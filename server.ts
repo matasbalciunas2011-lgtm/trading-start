@@ -1823,7 +1823,6 @@ app.use((_req, res, next) => {
 });
 
 // ---- Server-side Fixed App PIN Auth (async scrypt + timingSafeEqual + HMAC session token) ----
-const SESSION_SECRET = process.env.APP_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const PIN_REGEX = /^\d{4,8}$/;
 const PIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const PIN_RATE_WINDOW_MS = 60_000;
@@ -1836,6 +1835,12 @@ const DEFAULT_PIN_HASH = Buffer.from(
   '88dfc63a4ac8a72e59b518110be32329ba11138985dca2c45d5a52311713c03c2bdb4ab94d70abab36b90c0b7a20921a33c2e6b4037fcd2d44c1ce288518a31c',
   'hex'
 );
+const SESSION_SECRET =
+  process.env.APP_SESSION_SECRET ||
+  crypto
+    .createHmac('sha256', DEFAULT_PIN_HASH)
+    .update(`${process.env.APP_PIN || ''}:${process.env.VERCEL_PROJECT_ID || 'bellwatch-session-v1'}`)
+    .digest('hex');
 const pinRateMap = new Map<string, { fails: number; resetAt: number }>();
 
 function hashPinAsync(pin: string, salt: string): Promise<Buffer> {
@@ -2137,9 +2142,13 @@ app.get('/api/market/stream', async (req, res) => {
 
   let closed = false;
   let ticking = false;
+  const isServerless = Boolean(process.env.VERCEL);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
   const cleanup = () => {
     closed = true;
     clearInterval(intervalId);
+    if (timeoutId) clearTimeout(timeoutId);
   };
 
   const pushTick = async () => {
@@ -2159,6 +2168,7 @@ app.get('/api/market/stream', async (req, res) => {
     }
   };
 
+  res.write('retry: 1500\n\n');
   const intervalId = setInterval(() => {
     if (closed) {
       cleanup();
@@ -2166,6 +2176,13 @@ app.get('/api/market/stream', async (req, res) => {
     }
     void pushTick();
   }, 1000);
+
+  if (isServerless) {
+    timeoutId = setTimeout(() => {
+      cleanup();
+      res.end();
+    }, 8_000);
+  }
 
   req.on('close', cleanup);
   req.on('error', cleanup);
@@ -2424,7 +2441,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+export { app };
+
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
