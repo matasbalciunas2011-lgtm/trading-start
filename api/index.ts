@@ -1,3 +1,2478 @@
-import { app } from '../server';
+import express from 'express';
+import crypto from 'crypto';
 
-export default app;
+interface UniverseEntry {
+  symbol: string;
+  sector: string;
+  t212Status: 'Likely Invest' | 'Check T212' | 'CFD / Invest';
+  fallbackName: string;
+  baseRisk: 'Moderate' | 'High' | 'Extreme';
+  riskNote: string;
+}
+
+const SCANNER_UNIVERSE: UniverseEntry[] = [
+  { symbol: 'SOUN', sector: 'AI Voice', t212Status: 'Likely Invest', fallbackName: 'SoundHound AI', baseRisk: 'Extreme', riskNote: 'High short interest & news-driven intraday swings.' },
+  { symbol: 'BBAI', sector: 'Defense AI', t212Status: 'Likely Invest', fallbackName: 'BigBear.ai', baseRisk: 'Extreme', riskNote: 'Low share price with sharp pre-market reversals.' },
+  { symbol: 'PLUG', sector: 'Hydrogen', t212Status: 'Likely Invest', fallbackName: 'Plug Power', baseRisk: 'High', riskNote: 'Dilution history and heavy retail momentum swings.' },
+  { symbol: 'NIO', sector: 'EV', t212Status: 'CFD / Invest', fallbackName: 'NIO Inc.', baseRisk: 'High', riskNote: 'Sensitive to China macro headlines & delivery reports.' },
+  { symbol: 'RIVN', sector: 'EV', t212Status: 'CFD / Invest', fallbackName: 'Rivian Automotive', baseRisk: 'High', riskNote: 'Earnings & margin updates trigger wide gaps.' },
+  { symbol: 'LCID', sector: 'EV', t212Status: 'Likely Invest', fallbackName: 'Lucid Group', baseRisk: 'High', riskNote: 'Elevated short float with sudden squeeze bursts.' },
+  { symbol: 'ACHR', sector: 'eVTOL', t212Status: 'Likely Invest', fallbackName: 'Archer Aviation', baseRisk: 'High', riskNote: 'Pre-revenue aviation contracts drive sharp gaps.' },
+  { symbol: 'JOBY', sector: 'eVTOL', t212Status: 'Likely Invest', fallbackName: 'Joby Aviation', baseRisk: 'High', riskNote: 'FAA certification news creates abrupt volatility.' },
+  { symbol: 'LUNR', sector: 'Space', t212Status: 'Likely Invest', fallbackName: 'Intuitive Machines', baseRisk: 'Extreme', riskNote: 'NASA contract headlines cause double-digit moves.' },
+  { symbol: 'CLOV', sector: 'HealthTech', t212Status: 'Likely Invest', fallbackName: 'Clover Health', baseRisk: 'High', riskNote: 'Frequent retail chat room focus with sudden fades.' },
+  { symbol: 'OPEN', sector: 'PropTech', t212Status: 'Likely Invest', fallbackName: 'Opendoor Technologies', baseRisk: 'High', riskNote: 'Rate-sensitive swings on housing macro releases.' },
+  { symbol: 'GRAB', sector: 'Tech', t212Status: 'Likely Invest', fallbackName: 'Grab Holdings', baseRisk: 'Moderate', riskNote: 'Liquid Asia super-app with cleaner intraday spreads.' },
+  { symbol: 'SOFI', sector: 'FinTech', t212Status: 'CFD / Invest', fallbackName: 'SoFi Technologies', baseRisk: 'Moderate', riskNote: 'Very high liquidity and tight Trading 212 spreads.' },
+  { symbol: 'MARA', sector: 'Crypto Mining', t212Status: 'CFD / Invest', fallbackName: 'MARA Holdings', baseRisk: 'Extreme', riskNote: 'Amplifies Bitcoin moves 2x–3x intraday.' },
+  { symbol: 'RIOT', sector: 'Crypto Mining', t212Status: 'Likely Invest', fallbackName: 'Riot Platforms', baseRisk: 'Extreme', riskNote: 'Tracks crypto futures heavily in pre-market.' },
+  { symbol: 'CLSK', sector: 'Crypto Mining', t212Status: 'Likely Invest', fallbackName: 'CleanSpark', baseRisk: 'Extreme', riskNote: 'High beta crypto miner with sharp breakout wicks.' },
+  { symbol: 'CIFR', sector: 'Crypto Mining', t212Status: 'Likely Invest', fallbackName: 'Cipher Mining', baseRisk: 'Extreme', riskNote: 'Low float swings around hash-rate announcements.' },
+  { symbol: 'WULF', sector: 'Crypto / HPC', t212Status: 'Likely Invest', fallbackName: 'TeraWulf', baseRisk: 'Extreme', riskNote: 'AI data-center leasing rumors cause rapid gaps.' },
+  { symbol: 'IREN', sector: 'Crypto / HPC', t212Status: 'Likely Invest', fallbackName: 'IREN Limited', baseRisk: 'Extreme', riskNote: 'Momentum leader in BTC + HPC crossover rallies.' },
+  { symbol: 'QS', sector: 'Batteries', t212Status: 'Likely Invest', fallbackName: 'QuantumScape', baseRisk: 'High', riskNote: 'R&D milestone news sparks steep short squeezes.' },
+  { symbol: 'CHPT', sector: 'EV Charging', t212Status: 'Likely Invest', fallbackName: 'ChargePoint', baseRisk: 'Extreme', riskNote: 'Low-priced turnaround play with dilution risk.' },
+  { symbol: 'EVGO', sector: 'EV Charging', t212Status: 'Likely Invest', fallbackName: 'EVgo Inc.', baseRisk: 'High', riskNote: 'High short interest around federal funding news.' },
+  { symbol: 'FCEL', sector: 'Fuel Cell', t212Status: 'Likely Invest', fallbackName: 'FuelCell Energy', baseRisk: 'Extreme', riskNote: 'Wide swings and reverse-split risk; tight stops.' },
+  { symbol: 'NVAX', sector: 'Biotech', t212Status: 'Likely Invest', fallbackName: 'Novavax', baseRisk: 'Extreme', riskNote: 'Binary clinical/regulatory headlines move fast.' },
+  { symbol: 'IOVA', sector: 'Biotech', t212Status: 'Likely Invest', fallbackName: 'Iovance Biotherapeutics', baseRisk: 'High', riskNote: 'Oncology sales updates drive strong trend days.' },
+  { symbol: 'TLRY', sector: 'Cannabis', t212Status: 'Likely Invest', fallbackName: 'Tilray Brands', baseRisk: 'Extreme', riskNote: 'Policy chatter fuels rapid fade-and-pop cycles.' },
+  { symbol: 'AMC', sector: 'Entertainment', t212Status: 'CFD / Invest', fallbackName: 'AMC Entertainment', baseRisk: 'Extreme', riskNote: 'Social-media driven spikes with equity offering risk.' },
+  { symbol: 'AAL', sector: 'Airlines', t212Status: 'CFD / Invest', fallbackName: 'American Airlines', baseRisk: 'Moderate', riskNote: 'Fuel prices & travel guidance drive steady swings.' },
+  { symbol: 'SNAP', sector: 'Social Media', t212Status: 'CFD / Invest', fallbackName: 'Snap Inc.', baseRisk: 'High', riskNote: 'Large earnings gaps with liquid options flow.' },
+  { symbol: 'NOK', sector: 'Telecom', t212Status: 'CFD / Invest', fallbackName: 'Nokia', baseRisk: 'Moderate', riskNote: 'Lower volatility EU/US dual-listed bellwether.' },
+  { symbol: 'WBD', sector: 'Media', t212Status: 'CFD / Invest', fallbackName: 'Warner Bros. Discovery', baseRisk: 'Moderate', riskNote: 'Streaming & M&A headlines create clean range breaks.' },
+  { symbol: 'RUN', sector: 'Solar', t212Status: 'Likely Invest', fallbackName: 'Sunrun', baseRisk: 'High', riskNote: 'Highly reactive to Treasury yield & policy news.' },
+  { symbol: 'RXRX', sector: 'AI Biotech', t212Status: 'Likely Invest', fallbackName: 'Recursion Pharma', baseRisk: 'High', riskNote: 'Partnership headlines trigger multi-day runs.' },
+  { symbol: 'BB', sector: 'Cybersecurity', t212Status: 'Likely Invest', fallbackName: 'BlackBerry', baseRisk: 'High', riskNote: 'Legacy momentum ticker with periodic volume spikes.' },
+  // Liquid European & UK stocks under €20 (Trading 212 regulars)
+  { symbol: 'TUI1.DE', sector: 'Travel', t212Status: 'Likely Invest', fallbackName: 'TUI AG', baseRisk: 'High', riskNote: 'European travel swings on booking & fuel updates.' },
+  { symbol: 'LHA.DE', sector: 'Airlines', t212Status: 'Likely Invest', fallbackName: 'Lufthansa', baseRisk: 'Moderate', riskNote: 'German carrier sensitive to EU travel & oil prices.' },
+  { symbol: 'ORA.PA', sector: 'Telecom', t212Status: 'Likely Invest', fallbackName: 'Orange S.A.', baseRisk: 'Moderate', riskNote: 'French telecom stock with steady intraday liquidity.' },
+  { symbol: 'ISP.MI', sector: 'Banking', t212Status: 'Likely Invest', fallbackName: 'Intesa Sanpaolo', baseRisk: 'Moderate', riskNote: 'Liquid Italian bank reacting to ECB rate moves.' },
+  { symbol: 'SAN.MC', sector: 'Banking', t212Status: 'Likely Invest', fallbackName: 'Banco Santander', baseRisk: 'Moderate', riskNote: 'Large Spanish bank with high daily European volume.' },
+  { symbol: 'TEF.MC', sector: 'Telecom', t212Status: 'Likely Invest', fallbackName: 'Telefónica', baseRisk: 'Moderate', riskNote: 'Lower-priced Spanish telecom traded on Madrid exchange.' },
+  { symbol: 'NOKIA.HE', sector: 'Telecom', t212Status: 'Likely Invest', fallbackName: 'Nokia Oyj', baseRisk: 'Moderate', riskNote: 'Finnish 5G network leader; dual-listed EU/US.' },
+  { symbol: 'STLAM.MI', sector: 'Automotive', t212Status: 'Likely Invest', fallbackName: 'Stellantis', baseRisk: 'High', riskNote: 'European automaker moving on EV & sales updates.' },
+  { symbol: 'LLOY.L', sector: 'Banking', t212Status: 'Likely Invest', fallbackName: 'Lloyds Banking', baseRisk: 'Moderate', riskNote: 'UK retail bank quoted in GBp on London Stock Exchange.' },
+  { symbol: 'VOD.L', sector: 'Telecom', t212Status: 'Likely Invest', fallbackName: 'Vodafone Group', baseRisk: 'Moderate', riskNote: 'UK telecom giant with tight spreads in GBp.' },
+  { symbol: 'BARC.L', sector: 'Banking', t212Status: 'Likely Invest', fallbackName: 'Barclays', baseRisk: 'Moderate', riskNote: 'Liquid UK bank sensitive to rate & earnings headlines.' },
+  { symbol: 'RR.L', sector: 'Aerospace', t212Status: 'Likely Invest', fallbackName: 'Rolls-Royce', baseRisk: 'High', riskNote: 'Popular UK defense & aviation momentum name.' },
+  { symbol: 'IAG.L', sector: 'Airlines', t212Status: 'Likely Invest', fallbackName: 'IAG (British Airways)', baseRisk: 'Moderate', riskNote: 'European airline group sensitive to fuel & travel news.' },
+  { symbol: 'EZJ.L', sector: 'Airlines', t212Status: 'Likely Invest', fallbackName: 'easyJet', baseRisk: 'Moderate', riskNote: 'UK/EU budget airline with active intraday swings.' },
+  { symbol: 'BP.L', sector: 'Energy', t212Status: 'Likely Invest', fallbackName: 'BP plc', baseRisk: 'Moderate', riskNote: 'Major European energy stock tracking crude oil.' },
+  { symbol: 'BT-A.L', sector: 'Telecom', t212Status: 'Likely Invest', fallbackName: 'BT Group', baseRisk: 'Moderate', riskNote: 'UK telecom operator with active London liquidity.' },
+];
+
+const UNIVERSE_MAP = new Map<string, UniverseEntry>();
+for (const entry of SCANNER_UNIVERSE) {
+  UNIVERSE_MAP.set(entry.symbol, entry);
+}
+
+interface CandlePoint {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface StockQuoteServer {
+  symbol: string;
+  name: string;
+  exchange: string;
+  region: 'EU' | 'US';
+  sector: string;
+  currency: string;
+  priceNative: number;
+  priceEur: number;
+  prevCloseEur: number;
+  changeEur: number;
+  changePct: number;
+  prePostPriceEur: number | null;
+  prePostChangePct: number | null;
+  dayHighEur: number;
+  dayLowEur: number;
+  volume: number;
+  avgVolume: number;
+  relVolume: number;
+  marketCapEur: number | null;
+  marketState: 'PRE' | 'REGULAR' | 'POST' | 'CLOSED' | 'UNKNOWN';
+  t212Status: 'Likely Invest' | 'Check T212' | 'CFD / Invest';
+  riskRating: 'Moderate' | 'High' | 'Extreme';
+  riskNote: string;
+  anomalyTags: string[];
+  momentumScore: number;
+  setupScore: number;
+  stage: 'At Dip' | 'Early' | 'Building' | 'Extended';
+  newsSentiment: 'Bullish' | 'Bearish' | 'Neutral';
+  newsScore: number;
+  newsCount: number;
+  socialMentions: number;
+  topHeadline: string | null;
+  topHeadlineUrl: string | null;
+  driverLabel: string | null;
+  newsPublisher: string | null;
+  high52wEur: number | null;
+  low52wEur: number | null;
+  upside52wPct: number | null;
+  analystTargetEur: number | null;
+  analystTargetLowEur: number | null;
+  analystTargetHighEur: number | null;
+  analystUpsidePct: number | null;
+  analystCount: number;
+  analystRating: string | null;
+  high5dEur: number | null;
+  low5dEur: number | null;
+  upside5dPct: number | null;
+  avg2dMovePct: number | null;
+  max2dMovePct: number | null;
+  avg2hMovePct: number | null;
+  max2hMovePct: number | null;
+  upsideDayHighPct: number | null;
+  timeframeStats: Partial<
+    Record<'15m' | '30m' | '1h' | '2h' | '4h' | '1d' | '2d', { avgPct: number; maxPct: number }>
+  > | null;
+  plan: {
+    entryEur: number;
+    buyDipEur: number;
+    sellHighEur: number;
+    stopLossEur: number;
+    target1Eur: number;
+    target2Eur: number;
+    spreadEur: number;
+    spreadPct: number;
+    distanceToDipPct: number;
+    nearDip: boolean;
+    nearHigh: boolean;
+    riskPct: number;
+    reward1Pct: number;
+    reward2Pct: number;
+    riskRewardRatio: number;
+  };
+  updatedAt: number;
+  dataSource: 'live_yahoo' | 'simulated_preview';
+}
+
+interface DiscoveredScreenerItem {
+  symbol: string;
+  name: string;
+  exchange: string;
+  currency: string;
+  priceNative: number;
+  prevCloseNative: number;
+  changePct: number;
+  dayHighNative: number;
+  dayLowNative: number;
+  high52wNative: number | null;
+  low52wNative: number | null;
+  volume: number;
+  avgVolume: number;
+  marketCap: number | null;
+  marketState: 'PRE' | 'REGULAR' | 'POST' | 'CLOSED' | 'UNKNOWN';
+  sourceTag: string;
+}
+
+const YAHOO_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+};
+
+let fxCache: { eurPerUsd: number; eurPerGbp: number; fetchedAt: number; live: boolean } = {
+  eurPerUsd: 0.92,
+  eurPerGbp: 1.17,
+  fetchedAt: 0,
+  live: false,
+};
+
+const quoteCache = new Map<string, { quote: StockQuoteServer; fetchedAt: number }>();
+const chartCache = new Map<string, { candles: CandlePoint[]; quote: StockQuoteServer; fetchedAt: number }>();
+const inFlightQuotes = new Map<string, Promise<StockQuoteServer | null>>();
+const inFlightCharts = new Map<string, Promise<{ quote: StockQuoteServer; candles: CandlePoint[] }>>();
+
+let discoveryCache: {
+  items: DiscoveredScreenerItem[];
+  trendingSymbols: string[];
+  fetchedAt: number;
+} = {
+  items: [],
+  trendingSymbols: [],
+  fetchedAt: 0,
+};
+
+const ingestCache = new Map<string, { payload: any; fetchedAt: number }>();
+
+function roundPrice(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value < 1) return Math.round(value * 10000) / 10000;
+  if (value < 5) return Math.round(value * 1000) / 1000;
+  return Math.round(value * 100) / 100;
+}
+
+function sanitizeSymbol(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9.\-]/g, '').slice(0, 16);
+}
+
+function isValidEquitySymbol(sym: string): boolean {
+  if (!/^[A-Z]{1,5}(\.[A-Z])?$/.test(sym)) return false;
+  // Filter common 5-letter Nasdaq warrant/unit/rights/misc suffixes (W, R, U, Z, P)
+  if (sym.length === 5 && /[WRUZP]$/.test(sym)) return false;
+  return true;
+}
+
+function detectRegion(symbol: string, exchange: string, currency: string): 'EU' | 'US' {
+  const s = symbol.toUpperCase();
+  const ex = exchange.toUpperCase();
+  const cur = currency.toUpperCase();
+  if (
+    /\.(DE|PA|MI|MC|HE|AS|BR|LI|LS|L|ST|CO|OL|SW|VI|IR|WA|PR|AT)$/.test(s) ||
+    cur === 'EUR' ||
+    cur === 'GBP' ||
+    cur === 'SEK' ||
+    cur === 'DKK' ||
+    cur === 'NOK' ||
+    cur === 'CHF' ||
+    ['GER', 'FRA', 'PAR', 'MIL', 'MCE', 'HEL', 'AMS', 'BRU', 'LSE', 'STO', 'CPH', 'OSL', 'EBS', 'VIE', 'ISE', 'WSE', 'PRA'].includes(ex)
+  ) {
+    return 'EU';
+  }
+  return 'US';
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 6000): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers: YAHOO_HEADERS, signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchTextWithTimeout(url: string, timeoutMs = 6000): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers: YAHOO_HEADERS, signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getFxRates(): Promise<{ eurPerUsd: number; eurPerGbp: number; live: boolean }> {
+  if (Date.now() - fxCache.fetchedAt < 5 * 60 * 1000 && fxCache.fetchedAt > 0) {
+    return { eurPerUsd: fxCache.eurPerUsd, eurPerGbp: fxCache.eurPerGbp, live: fxCache.live };
+  }
+  try {
+    const [usdData, gbpData] = await Promise.all([
+      fetchJsonWithTimeout('https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X?range=1d&interval=15m', 5000),
+      fetchJsonWithTimeout('https://query1.finance.yahoo.com/v8/finance/chart/EURGBP=X?range=1d&interval=15m', 5000),
+    ]);
+    const usdPerEur = Number(usdData?.chart?.result?.[0]?.meta?.regularMarketPrice);
+    const gbpPerEur = Number(gbpData?.chart?.result?.[0]?.meta?.regularMarketPrice);
+    if (Number.isFinite(usdPerEur) && usdPerEur > 0.5 && usdPerEur < 2) {
+      fxCache.eurPerUsd = 1 / usdPerEur;
+      fxCache.live = true;
+    }
+    if (Number.isFinite(gbpPerEur) && gbpPerEur > 0.5 && gbpPerEur < 2) {
+      fxCache.eurPerGbp = 1 / gbpPerEur;
+    }
+    fxCache.fetchedAt = Date.now();
+  } catch {
+    fxCache.fetchedAt = Date.now() - 4 * 60 * 1000;
+  }
+  return { eurPerUsd: fxCache.eurPerUsd, eurPerGbp: fxCache.eurPerGbp, live: fxCache.live };
+}
+
+function currencyToEurMultiplier(currency: string, fx: { eurPerUsd: number; eurPerGbp: number }): number {
+  const cur = (currency || 'USD').trim();
+  if (cur === 'EUR') return 1;
+  if (cur === 'GBP') return fx.eurPerGbp;
+  if (cur === 'GBp') return fx.eurPerGbp / 100;
+  return fx.eurPerUsd;
+}
+
+interface TickerNewsIntel {
+  sentiment: 'Bullish' | 'Bearish' | 'Neutral';
+  score: number; // -100 to +100
+  newsCount: number;
+  socialMentions: number;
+  hasDilutionRisk: boolean;
+  topHeadline: string | null;
+  topHeadlineUrl: string | null;
+  driverLabel: string | null;
+  newsPublisher: string | null;
+  updatedAt: number;
+}
+
+const liveIntelMap = new Map<string, TickerNewsIntel>();
+let intelRefreshing = false;
+let intelCursor = 0;
+
+const EMPTY_INTEL: TickerNewsIntel = {
+  sentiment: 'Neutral',
+  score: 0,
+  newsCount: 0,
+  socialMentions: 0,
+  hasDilutionRisk: false,
+  topHeadline: null,
+  topHeadlineUrl: null,
+  driverLabel: null,
+  newsPublisher: null,
+  updatedAt: 0,
+};
+
+interface AnalystTargetEntry {
+  targetMeanNative: number | null;
+  targetLowNative: number | null;
+  targetHighNative: number | null;
+  currentPriceNative: number | null;
+  analystCount: number;
+  rating: string | null;
+  fetchedAt: number;
+}
+
+const analystTargetCache = new Map<string, AnalystTargetEntry>();
+let analystRefreshing = false;
+let analystCursor = 0;
+
+let yahooSessionCache: { cookie: string; crumb: string; fetchedAt: number } | null = null;
+let yahooSessionPromise: Promise<{ cookie: string; crumb: string } | null> | null = null;
+const YAHOO_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+async function getYahooSession(forceRefresh = false): Promise<{ cookie: string; crumb: string } | null> {
+  const now = Date.now();
+  if (!forceRefresh && yahooSessionCache && now - yahooSessionCache.fetchedAt < 25 * 60_000) {
+    return yahooSessionCache;
+  }
+  if (yahooSessionPromise) return yahooSessionPromise;
+
+  yahooSessionPromise = (async () => {
+    try {
+      const cCtrl = new AbortController();
+      const cTimer = setTimeout(() => cCtrl.abort(), 5000);
+      const cRes = await fetch('https://fc.yahoo.com', {
+        headers: { 'User-Agent': YAHOO_UA },
+        signal: cCtrl.signal,
+      }).finally(() => clearTimeout(cTimer));
+
+      const setCookies =
+        typeof (cRes.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (cRes.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      const cookie = setCookies.map((s) => s.split(';')[0]).filter(Boolean).join('; ');
+      if (!cookie) return null;
+
+      const crCtrl = new AbortController();
+      const crTimer = setTimeout(() => crCtrl.abort(), 5000);
+      const crRes = await fetch('https://query1.finance.yahoo.com/v1/test/getcrumb', {
+        headers: { 'User-Agent': YAHOO_UA, Cookie: cookie },
+        signal: crCtrl.signal,
+      }).finally(() => clearTimeout(crTimer));
+
+      if (!crRes.ok) return null;
+      const crumb = (await crRes.text()).trim();
+      if (!crumb || crumb.includes('{') || crumb.length > 60) return null;
+
+      yahooSessionCache = { cookie, crumb, fetchedAt: Date.now() };
+      return yahooSessionCache;
+    } catch {
+      return null;
+    } finally {
+      yahooSessionPromise = null;
+    }
+  })();
+
+  return yahooSessionPromise;
+}
+
+function formatRecommendationKey(raw: unknown): string | null {
+  const key = String(raw || '').toLowerCase().trim();
+  if (key === 'strong_buy') return 'Strong Buy';
+  if (key === 'buy') return 'Buy';
+  if (key === 'hold') return 'Hold';
+  if (key === 'underperform') return 'Sell';
+  if (key === 'sell' || key === 'strong_sell') return 'Strong Sell';
+  return null;
+}
+
+async function fetchSingleAnalystTarget(symbol: string): Promise<AnalystTargetEntry | null> {
+  const session = await getYahooSession(false);
+  if (!session) return null;
+  const doFetch = async (sess: { cookie: string; crumb: string }) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const url = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(
+        symbol
+      )}?modules=financialData&crumb=${encodeURIComponent(sess.crumb)}`;
+      return await fetch(url, {
+        headers: { 'User-Agent': YAHOO_UA, Cookie: sess.cookie },
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let res = await doFetch(session);
+    if (res.status === 401 || res.status === 403) {
+      const fresh = await getYahooSession(true);
+      if (!fresh) return null;
+      res = await doFetch(fresh);
+    }
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      quoteSummary?: {
+        result?: Array<{
+          financialData?: {
+            currentPrice?: { raw?: number };
+            targetMeanPrice?: { raw?: number };
+            targetLowPrice?: { raw?: number };
+            targetHighPrice?: { raw?: number };
+            numberOfAnalystOpinions?: { raw?: number };
+            recommendationKey?: string;
+          };
+        }>;
+      };
+    };
+    const fd = json?.quoteSummary?.result?.[0]?.financialData;
+    const mean = Number(fd?.targetMeanPrice?.raw);
+    const low = Number(fd?.targetLowPrice?.raw);
+    const high = Number(fd?.targetHighPrice?.raw);
+    const cur = Number(fd?.currentPrice?.raw);
+    const count = Math.max(0, Math.round(Number(fd?.numberOfAnalystOpinions?.raw || 0)));
+    const entry: AnalystTargetEntry = {
+      targetMeanNative: Number.isFinite(mean) && mean > 0 && count > 0 ? mean : null,
+      targetLowNative: Number.isFinite(low) && low > 0 && count > 0 ? low : null,
+      targetHighNative: Number.isFinite(high) && high > 0 && count > 0 ? high : null,
+      currentPriceNative: Number.isFinite(cur) && cur > 0 ? cur : null,
+      analystCount: count,
+      rating: formatRecommendationKey(fd?.recommendationKey),
+      fetchedAt: Date.now(),
+    };
+    analystTargetCache.set(symbol, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureAnalystTarget(symbol: string): Promise<void> {
+  const existing = analystTargetCache.get(symbol);
+  if (existing && Date.now() - existing.fetchedAt < 60 * 60_000) return;
+  await fetchSingleAnalystTarget(symbol);
+}
+
+async function refreshAnalystTargets() {
+  if (analystRefreshing) return;
+  analystRefreshing = true;
+  try {
+    const symsSet = new Set<string>();
+    for (const u of SCANNER_UNIVERSE) symsSet.add(u.symbol);
+    for (const d of discoveryCache.items) symsSet.add(d.symbol);
+    const allSyms = Array.from(symsSet);
+    if (allSyms.length === 0) return;
+
+    const now = Date.now();
+    // Pick up to 35 stale/unfetched tickers per 20s cycle
+    const batch: string[] = [];
+    for (let i = 0; i < allSyms.length && batch.length < 35; i++) {
+      const sym = allSyms[(analystCursor + i) % allSyms.length];
+      const existing = analystTargetCache.get(sym);
+      if (!existing || now - existing.fetchedAt >= 60 * 60_000) {
+        batch.push(sym);
+      }
+    }
+    analystCursor = (analystCursor + 35) % allSyms.length;
+    if (batch.length === 0) return;
+
+    // Warm session once before parallel fanout
+    await getYahooSession(false);
+    await mapWithConcurrency(batch, 8, async (sym) => {
+      await fetchSingleAnalystTarget(sym);
+      return true;
+    });
+  } catch {
+    // silently keep cache
+  } finally {
+    analystRefreshing = false;
+  }
+}
+
+function computeAnalystFields(
+  symbol: string,
+  priceNative: number,
+  priceEur: number,
+  mult: number
+): Pick<
+  StockQuoteServer,
+  | 'analystTargetEur'
+  | 'analystTargetLowEur'
+  | 'analystTargetHighEur'
+  | 'analystUpsidePct'
+  | 'analystCount'
+  | 'analystRating'
+> {
+  const entry = analystTargetCache.get(symbol);
+  if (!entry || !entry.targetMeanNative || entry.analystCount <= 0 || priceEur <= 0) {
+    return {
+      analystTargetEur: null,
+      analystTargetLowEur: null,
+      analystTargetHighEur: null,
+      analystUpsidePct: null,
+      analystCount: 0,
+      analystRating: entry?.rating || null,
+    };
+  }
+  // Guard against UK pence vs pounds mismatch (GBp vs GBP)
+  let scale = 1;
+  if (entry.currentPriceNative && entry.currentPriceNative > 0 && priceNative > 0) {
+    const ratio = entry.currentPriceNative / priceNative;
+    if (ratio > 50 && ratio < 200) scale = 0.01;
+    else if (ratio > 0.005 && ratio < 0.02) scale = 100;
+  }
+  const targetEur = roundPrice(entry.targetMeanNative * scale * mult);
+  const lowEur = entry.targetLowNative ? roundPrice(entry.targetLowNative * scale * mult) : null;
+  const highEur = entry.targetHighNative ? roundPrice(entry.targetHighNative * scale * mult) : null;
+  const upsidePct = targetEur > 0 ? Math.round(((targetEur - priceEur) / priceEur) * 1000) / 10 : null;
+  return {
+    analystTargetEur: targetEur,
+    analystTargetLowEur: lowEur,
+    analystTargetHighEur: highEur,
+    analystUpsidePct: upsidePct,
+    analystCount: entry.analystCount,
+    analystRating: entry.rating,
+  };
+}
+
+function getTickerIntel(symbol: string): TickerNewsIntel {
+  return liveIntelMap.get(symbol) || EMPTY_INTEL;
+}
+
+type TimeframeKey = '15m' | '30m' | '1h' | '2h' | '4h' | '1d' | '2d';
+type TimeframeMoveStat = { avgPct: number; maxPct: number };
+
+interface ShortTermStatsEntry {
+  high5dNative: number;
+  low5dNative: number;
+  avg2dMovePct: number;
+  max2dMovePct: number;
+  avg2hMovePct: number;
+  max2hMovePct: number;
+  timeframeStats: Partial<Record<TimeframeKey, TimeframeMoveStat>>;
+  fetchedAt: number;
+}
+
+const shortTermStatsCache = new Map<string, ShortTermStatsEntry>();
+let shortTermRefreshing = false;
+let shortTermCursor = 0;
+
+function calcSwingStat(values: number[]): TimeframeMoveStat | undefined {
+  if (values.length === 0) return undefined;
+  const avg = Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10;
+  const max = Math.round(Math.max(...values) * 10) / 10;
+  return { avgPct: avg, maxPct: max };
+}
+
+function calcRollingWindowSwings(
+  bars: Array<{ time: number; high: number; low: number }>,
+  windowBars: number,
+  maxStepGapSec: number
+): number[] {
+  const swings: number[] = [];
+  if (bars.length < windowBars) return swings;
+  for (let i = windowBars - 1; i < bars.length; i++) {
+    let contiguous = true;
+    let hi = bars[i].high;
+    let lo = bars[i].low;
+    for (let j = i - windowBars + 1; j < i; j++) {
+      const gap = bars[j + 1].time - bars[j].time;
+      if (gap <= 0 || gap > maxStepGapSec) {
+        contiguous = false;
+        break;
+      }
+      if (bars[j].high > hi) hi = bars[j].high;
+      if (bars[j].low < lo) lo = bars[j].low;
+    }
+    if (!contiguous) continue;
+    if (lo > 0) swings.push(((hi - lo) / lo) * 100);
+  }
+  return swings;
+}
+
+async function fetchSingleShortTermStats(symbol: string): Promise<ShortTermStatsEntry | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5500);
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      symbol
+    )}?interval=15m&range=5d`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': YAHOO_UA },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const result = json?.chart?.result?.[0];
+    const ts = result?.timestamp;
+    const q = result?.indicators?.quote?.[0];
+    if (!q || !Array.isArray(q.high) || !Array.isArray(q.low) || !Array.isArray(ts)) return null;
+
+    const bars: Array<{ time: number; high: number; low: number }> = [];
+    for (let i = 0; i < Math.min(ts.length, q.high.length, q.low.length); i++) {
+      const t = Number(ts[i]);
+      const h = Number(q.high[i]);
+      const l = Number(q.low[i]);
+      if (Number.isFinite(t) && Number.isFinite(h) && Number.isFinite(l) && h > 0 && l > 0 && h >= l) {
+        bars.push({ time: t, high: h, low: l });
+      }
+    }
+    if (bars.length === 0) return null;
+
+    const high5dNative = Math.max(...bars.map((b) => b.high));
+    const low5dNative = Math.min(...bars.map((b) => b.low));
+
+    // Real contiguous same-session swings from 15-minute candles (allow up to 30m step gap)
+    const swings15m = bars.filter((b) => b.low > 0).map((b) => ((b.high - b.low) / b.low) * 100);
+    const swings30m = calcRollingWindowSwings(bars, 2, 1800);
+    const swings1h = calcRollingWindowSwings(bars, 4, 1800);
+    const swings2h = calcRollingWindowSwings(bars, 8, 1800);
+    const swings4h = calcRollingWindowSwings(bars, 16, 1800);
+
+    // Group real intraday bars by UTC trading date for 1d & 2d swings
+    const byDay = new Map<string, { high: number; low: number }>();
+    for (const b of bars) {
+      const dk = new Date(b.time * 1000).toISOString().slice(0, 10);
+      const cur = byDay.get(dk);
+      if (!cur) byDay.set(dk, { high: b.high, low: b.low });
+      else {
+        cur.high = Math.max(cur.high, b.high);
+        cur.low = Math.min(cur.low, b.low);
+      }
+    }
+    const dayBars = Array.from(byDay.values());
+    const swings1d = dayBars.filter((d) => d.low > 0).map((d) => ((d.high - d.low) / d.low) * 100);
+    const swings2d: number[] = [];
+    for (let i = 1; i < dayBars.length; i++) {
+      const h2 = Math.max(dayBars[i].high, dayBars[i - 1].high);
+      const l2 = Math.min(dayBars[i].low, dayBars[i - 1].low);
+      if (l2 > 0) swings2d.push(((h2 - l2) / l2) * 100);
+    }
+    if (swings2d.length === 0 && swings1d.length > 0) {
+      swings2d.push(swings1d[0]);
+    }
+
+    const stat15m = calcSwingStat(swings15m);
+    const stat30m = calcSwingStat(swings30m.length > 0 ? swings30m : swings15m);
+    const stat1h = calcSwingStat(swings1h.length > 0 ? swings1h : swings30m.length > 0 ? swings30m : swings15m);
+    const stat2h = calcSwingStat(swings2h.length > 0 ? swings2h : swings1h.length > 0 ? swings1h : swings15m);
+    const stat4h = calcSwingStat(swings4h.length > 0 ? swings4h : swings2h.length > 0 ? swings2h : swings1d);
+    const stat1d = calcSwingStat(swings1d);
+    const stat2d = calcSwingStat(swings2d);
+
+    const timeframeStats: Partial<Record<TimeframeKey, TimeframeMoveStat>> = {};
+    if (stat15m) timeframeStats['15m'] = stat15m;
+    if (stat30m) timeframeStats['30m'] = stat30m;
+    if (stat1h) timeframeStats['1h'] = stat1h;
+    if (stat2h) timeframeStats['2h'] = stat2h;
+    if (stat4h) timeframeStats['4h'] = stat4h;
+    if (stat1d) timeframeStats['1d'] = stat1d;
+    if (stat2d) timeframeStats['2d'] = stat2d;
+
+    const avg2hMovePct = stat2h?.avgPct ?? 0;
+    const max2hMovePct = stat2h?.maxPct ?? 0;
+    const avg2dMovePct = stat2d?.avgPct ?? 0;
+    const max2dMovePct = stat2d?.maxPct ?? 0;
+
+    const entry: ShortTermStatsEntry = {
+      high5dNative,
+      low5dNative,
+      avg2dMovePct,
+      max2dMovePct,
+      avg2hMovePct,
+      max2hMovePct,
+      timeframeStats,
+      fetchedAt: Date.now(),
+    };
+    shortTermStatsCache.set(symbol, entry);
+    return entry;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ensureShortTermStats(symbol: string): Promise<void> {
+  const existing = shortTermStatsCache.get(symbol);
+  if (existing && Date.now() - existing.fetchedAt < 15 * 60_000) return;
+  await fetchSingleShortTermStats(symbol);
+}
+
+async function refreshShortTermStats() {
+  if (shortTermRefreshing) return;
+  shortTermRefreshing = true;
+  try {
+    const symsSet = new Set<string>();
+    for (const u of SCANNER_UNIVERSE) symsSet.add(u.symbol);
+    for (const d of discoveryCache.items) symsSet.add(d.symbol);
+    const allSyms = Array.from(symsSet);
+    if (allSyms.length === 0) return;
+
+    const now = Date.now();
+    const batch: string[] = [];
+    for (let i = 0; i < allSyms.length && batch.length < 35; i++) {
+      const sym = allSyms[(shortTermCursor + i) % allSyms.length];
+      const existing = shortTermStatsCache.get(sym);
+      if (!existing || now - existing.fetchedAt >= 15 * 60_000) {
+        batch.push(sym);
+      }
+    }
+    shortTermCursor = (shortTermCursor + 35) % allSyms.length;
+    if (batch.length === 0) return;
+
+    await mapWithConcurrency(batch, 8, async (sym) => {
+      await fetchSingleShortTermStats(sym);
+      return true;
+    });
+  } catch {
+    // silently keep cache
+  } finally {
+    shortTermRefreshing = false;
+  }
+}
+
+function computeShortTermFields(
+  symbol: string,
+  priceEur: number,
+  dayHighEur: number,
+  dayLowEur: number,
+  mult: number
+): Pick<
+  StockQuoteServer,
+  | 'high5dEur'
+  | 'low5dEur'
+  | 'upside5dPct'
+  | 'avg2dMovePct'
+  | 'max2dMovePct'
+  | 'avg2hMovePct'
+  | 'max2hMovePct'
+  | 'upsideDayHighPct'
+  | 'timeframeStats'
+> {
+  const effectiveDayHigh = dayHighEur > 0 ? Math.max(dayHighEur, priceEur) : priceEur;
+  const upsideDayHighPct =
+    priceEur > 0 ? Math.round(((effectiveDayHigh - priceEur) / priceEur) * 1000) / 10 : null;
+  const entry = shortTermStatsCache.get(symbol);
+  if (!entry || priceEur <= 0) {
+    return {
+      high5dEur: null,
+      low5dEur: null,
+      upside5dPct: null,
+      avg2dMovePct: null,
+      max2dMovePct: null,
+      avg2hMovePct: null,
+      max2hMovePct: null,
+      upsideDayHighPct,
+      timeframeStats: null,
+    };
+  }
+  const high5dEur = roundPrice(Math.max(entry.high5dNative * mult, dayHighEur || 0, priceEur));
+  const rawLow = entry.low5dNative * mult;
+  const low5dEur = roundPrice(
+    dayLowEur > 0 ? Math.min(rawLow, dayLowEur, priceEur) : Math.min(rawLow, priceEur)
+  );
+  const upside5dPct =
+    high5dEur > 0 && priceEur > 0 ? Math.round(((high5dEur - priceEur) / priceEur) * 1000) / 10 : null;
+  return {
+    high5dEur,
+    low5dEur,
+    upside5dPct,
+    avg2dMovePct: entry.avg2dMovePct,
+    max2dMovePct: entry.max2dMovePct,
+    avg2hMovePct: entry.avg2hMovePct,
+    max2hMovePct: entry.max2hMovePct,
+    upsideDayHighPct,
+    timeframeStats: entry.timeframeStats,
+  };
+}
+
+function detectDriverLabel(title: string): string | null {
+  const t = title.toLowerCase();
+  if (/\b(offering|dilution|dilutive|reverse split|shelf registration|atm offering|warrants?)\b/.test(t)) {
+    return 'Dilution Risk';
+  }
+  if (/\b(fda|clinical|phase [123]|trial|pdufa|drug approval|biotech)\b/.test(t)) {
+    return 'FDA / Trial';
+  }
+  if (/\b(short squeeze|squeeze|short interest|gamma)\b/.test(t)) {
+    return 'Short Squeeze';
+  }
+  if (/\b(upgraded?|price target raised|raises? price target|outperform|buy rating|overweight|initiates? with buy)\b/.test(t)) {
+    return 'Analyst Upgrade';
+  }
+  if (/\b(downgraded?|price target cut|cuts? price target|underperform|sell rating|underweight|slashes? target)\b/.test(t)) {
+    return 'Analyst Cut';
+  }
+  if (/\b(insider|ceo|cfo|founder|executive|chairman|director buys?|stake|activist)\b/.test(t)) {
+    return 'Insider / Exec';
+  }
+  if (/\b(earnings|eps|q[1-4]\s*(results?|earnings?|report)|quarterly results?|guidance|beats? estimates?|misses? estimates?)\b/.test(t)) {
+    return 'Earnings / Results';
+  }
+  if (/\b(merger|acquisition|acquires?|acquired|buyout|takeover|to buy)\b/.test(t)) {
+    return 'M&A / Buyout';
+  }
+  if (/\b(contract|partnership|partners? with|agreement|awarded|collaboration|supply deal|licensing deal|signs? deal|multi-year deal|joint venture)\b/.test(t)) {
+    return 'Contract / Deal';
+  }
+  if (/\b(lawsuit|investigation|sec probe|subpoena|fraud|recall|bankruptcy|chapter 11|delist(ing)?|class action)\b/.test(t)) {
+    return 'Legal / Warning';
+  }
+  if (/\b(stocktwits|reddit|wallstreetbets|pennystocks|retail bulls?|meme stock|trending on)\b/.test(t)) {
+    return 'Social / Retail';
+  }
+  if (/\b(launches?|launching|unveils?|debuts?|rolls? out|patent|new product|commercialization)\b/.test(t)) {
+    return 'Product / Launch';
+  }
+  if (/\b(dividend|buyback|repurchase)\b/.test(t)) {
+    return 'Buyback / Div';
+  }
+  return 'Market News';
+}
+
+function scoreHeadlineWeighted(title: string): { points: number; isSocial: boolean; isDilution: boolean } {
+  const t = title.toLowerCase();
+  const strongBull: RegExp[] = [
+    /\bfda approval\b/, /\bapproved\b/, /\bbeats? earnings\b/, /\bearnings beat\b/,
+    /\bmajor contract\b/, /\bshort squeeze\b/, /\bprice target raised\b/, /\braises? price target\b/,
+    /\bupgraded?\b/, /\bpartnership\b/, /\bacquisition\b/, /\brecord revenue\b/,
+    /\bguidance raised\b/, /\bbreakout\b/, /\bbuyback\b/, /\binsider buy(ing)?\b/,
+  ];
+  const mildBull: RegExp[] = [
+    /\bsurge[sd]?\b/, /\bjumps?\b/, /\bsoars?\b/, /\brally\b/, /\bcontract\b/,
+    /\bgrowth\b/, /\bprofit(able)?\b/, /\blaunch(es|ed)?\b/, /\bwin[sn]?\b/,
+    /\bbullish\b/, /\boutperform\b/, /\bhigher\b/, /\bstrong\b/, /\bboosts?\b/,
+    /\b(supply|licensing|multi-year|defense|government) deal\b/,
+  ];
+  const strongBear: RegExp[] = [
+    /\boffering\b/, /\bdilution\b/, /\breverse split\b/, /\bbankruptcy\b/,
+    /\bsec investigation\b/, /\bfraud\b/, /\bhalted\b/, /\bdelisting\b/,
+    /\bsubpoena\b/, /\bdowngraded?\b/, /\brecall\b/, /\bprice target cut\b/,
+  ];
+  const mildBear: RegExp[] = [
+    /\bdrops?\b/, /\bplunges?\b/, /\bfalls?\b/, /\bmiss(es|ed)?\b/, /\blawsuit\b/,
+    /\bunderperform\b/, /\bdelays?\b/, /\bcrash(es)?\b/, /\bprobe\b/,
+    /\bwarning\b/, /\bbearish\b/, /\blower\b/, /\bslips?\b/, /\bslump(s|ed)?\b/,
+    /\bcuts? (guidance|outlook|forecast|dividend|price target)\b/,
+  ];
+
+  let points = 0;
+  for (const r of strongBull) if (r.test(t)) points += 28;
+  for (const r of mildBull) if (r.test(t)) points += 12;
+  for (const r of strongBear) if (r.test(t)) points -= 34;
+  for (const r of mildBear) if (r.test(t)) points -= 14;
+
+  const isSocial = /\b(stocktwits|reddit|wallstreetbets|pennystocks|retail bulls?|meme stock)\b/.test(t);
+  const isDilution = /\b(offering|dilution|reverse split|bankruptcy|delist(ing)?)\b/.test(t);
+
+  return { points: Math.max(-60, Math.min(60, points)), isSocial, isDilution };
+}
+
+function matchHeadlineToTicker(title: string, symbol: string, name: string): boolean {
+  const baseSym = symbol.split('.')[0].split('-')[0].toUpperCase();
+  if (baseSym.length >= 2) {
+    const escaped = baseSym.replace(/[^A-Z0-9]/g, '');
+    if (new RegExp(`(\\$|\\(|\\b)${escaped}(\\)|\\b)`).test(title.toUpperCase())) {
+      if (escaped.length <= 2) {
+        return new RegExp(`(\\$${escaped}\\b|\\(${escaped}\\))`).test(title.toUpperCase());
+      }
+      return true;
+    }
+  }
+  const firstWord = name.toLowerCase().split(/[\s,.\-]+/)[0] || '';
+  if (
+    firstWord.length >= 6 &&
+    !['global', 'united', 'american', 'national', 'international', 'digital', 'energy', 'health', 'group', 'holdings', 'corp'].includes(firstWord)
+  ) {
+    return title.toLowerCase().includes(firstWord);
+  }
+  return false;
+}
+
+const directHeadlineCache = new Map<string, { items: ParsedRssItem[]; fetchedAt: number }>();
+
+async function refreshLiveNewsIntel() {
+  if (intelRefreshing) return;
+  intelRefreshing = true;
+  try {
+    const queries = [
+      'https://news.google.com/rss/search?q=' +
+        encodeURIComponent('(site:stocktwits.com OR stocktwits OR pennystocks OR wallstreetbets) stock when:3d') +
+        '&hl=en-US&gl=US&ceid=US:en',
+      'https://news.google.com/rss/search?q=' +
+        encodeURIComponent('stock (analyst upgrade OR analyst downgrade OR price target OR insider buying OR CEO) when:2d') +
+        '&hl=en-US&gl=US&ceid=US:en',
+      'https://news.google.com/rss/search?q=' +
+        encodeURIComponent('(small cap OR penny stock OR European stock) (FDA OR earnings OR contract OR offering OR dilution) when:2d') +
+        '&hl=en-US&gl=US&ceid=US:en',
+    ];
+
+    const knownSymbols = new Map<string, string>();
+    for (const u of SCANNER_UNIVERSE) knownSymbols.set(u.symbol, u.fallbackName);
+    for (const d of discoveryCache.items) {
+      if (!knownSymbols.has(d.symbol)) knownSymbols.set(d.symbol, d.name);
+    }
+    const allSyms = Array.from(knownSymbols.keys());
+
+    // Rotate through 20 individual tickers per cycle so EVERY stock gets real direct Yahoo RSS news quickly!
+    const sliceSize = 20;
+    const start = allSyms.length > 0 ? intelCursor % allSyms.length : 0;
+    const batchSyms: string[] = [];
+    for (let i = 0; i < Math.min(sliceSize, allSyms.length); i++) {
+      batchSyms.push(allSyms[(start + i) % allSyms.length]);
+    }
+    intelCursor = allSyms.length > 0 ? (start + sliceSize) % allSyms.length : 0;
+
+    const [globalResponses, perTickerResults] = await Promise.all([
+      Promise.allSettled(queries.map((u) => fetchTextWithTimeout(u, 5500))),
+      mapWithConcurrency(batchSyms, 6, async (sym) => {
+        try {
+          const xml = await fetchTextWithTimeout(
+            `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(sym)}&region=US&lang=en-US`,
+            4500
+          );
+          return { sym, items: parseRssItems(xml, 'Yahoo Finance', 6) };
+        } catch {
+          return { sym, items: [] as ParsedRssItem[] };
+        }
+      }),
+    ]);
+
+    const globalItems: ParsedRssItem[] = [];
+    for (const r of globalResponses) {
+      if (r.status === 'fulfilled') {
+        globalItems.push(...parseRssItems(r.value, 'Market Feed', 20));
+      }
+    }
+
+    const now = Date.now();
+    for (const row of perTickerResults) {
+      if (row.items.length > 0) {
+        directHeadlineCache.set(row.sym, { items: row.items, fetchedAt: now });
+      }
+    }
+
+    for (const [sym, name] of knownSymbols.entries()) {
+      const cachedDirect = directHeadlineCache.get(sym);
+      const direct = cachedDirect && now - cachedDirect.fetchedAt < 30 * 60_000 ? cachedDirect.items : [];
+      const fromGlobal = globalItems.filter((h) => matchHeadlineToTicker(h.title, sym, name));
+      const mergedRaw = [...direct, ...fromGlobal];
+      if (mergedRaw.length === 0) continue;
+
+      const seen = new Set<string>();
+      const matched: ParsedRssItem[] = [];
+      for (const h of mergedRaw) {
+        const key = h.title.toLowerCase().slice(0, 65);
+        if (!seen.has(key)) {
+          seen.add(key);
+          matched.push(h);
+        }
+      }
+
+      let totalScore = 0;
+      let socialCount = 0;
+      let hasDilutionRisk = false;
+      let bestItem: ParsedRssItem | null = null;
+      let bestWeight = -1;
+
+      for (const h of matched) {
+        const res = scoreHeadlineWeighted(h.title);
+        totalScore += res.points;
+        if (res.isSocial || h.sourceType === 'Social') socialCount += 1;
+        if (res.isDilution) hasDilutionRisk = true;
+        const label = detectDriverLabel(h.title);
+        const driverBonus = label && label !== 'Market News' ? 10 : 0;
+        const absWeight = Math.abs(res.points) + driverBonus + (h.link ? 5 : 0);
+        if (absWeight > bestWeight) {
+          bestWeight = absWeight;
+          bestItem = h;
+        }
+      }
+
+      const clampedScore = Math.max(-100, Math.min(100, Math.round(totalScore)));
+      const sentiment: TickerNewsIntel['sentiment'] =
+        clampedScore >= 10 ? 'Bullish' : clampedScore <= -10 ? 'Bearish' : 'Neutral';
+
+      liveIntelMap.set(sym, {
+        sentiment,
+        score: clampedScore,
+        newsCount: matched.length,
+        socialMentions: socialCount,
+        hasDilutionRisk,
+        topHeadline: bestItem?.title.slice(0, 140) || null,
+        topHeadlineUrl: bestItem?.link || null,
+        driverLabel: bestItem ? detectDriverLabel(bestItem.title) : null,
+        newsPublisher: bestItem?.publisher || null,
+        updatedAt: now,
+      });
+    }
+  } catch {
+    // keep previous intel cache silently
+  } finally {
+    intelRefreshing = false;
+  }
+}
+
+let directNewsRefreshing = false;
+let directNewsCursor = 0;
+
+async function refreshDirectTickerNewsBatch() {
+  if (directNewsRefreshing) return;
+  directNewsRefreshing = true;
+  try {
+    const knownSymbols = new Map<string, string>();
+    for (const u of SCANNER_UNIVERSE) knownSymbols.set(u.symbol, u.fallbackName);
+    for (const d of discoveryCache.items) {
+      if (!knownSymbols.has(d.symbol)) knownSymbols.set(d.symbol, d.name);
+    }
+    const allSyms = Array.from(knownSymbols.keys());
+    if (allSyms.length === 0) return;
+
+    const batchSize = 10;
+    const start = directNewsCursor % allSyms.length;
+    const batchSyms: string[] = [];
+    for (let i = 0; i < Math.min(batchSize, allSyms.length); i++) {
+      batchSyms.push(allSyms[(start + i) % allSyms.length]);
+    }
+    directNewsCursor = (start + batchSize) % allSyms.length;
+
+    const results = await mapWithConcurrency(batchSyms, 5, async (sym) => {
+      try {
+        const xml = await fetchTextWithTimeout(
+          `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(sym)}&region=US&lang=en-US`,
+          4000
+        );
+        return { sym, items: parseRssItems(xml, 'Yahoo Finance', 6) };
+      } catch {
+        return { sym, items: [] as ParsedRssItem[] };
+      }
+    });
+
+    const now = Date.now();
+    for (const row of results) {
+      if (row.items.length === 0) continue;
+      directHeadlineCache.set(row.sym, { items: row.items, fetchedAt: now });
+
+      let totalScore = 0;
+      let socialCount = 0;
+      let hasDilutionRisk = false;
+      let bestItem: ParsedRssItem | null = null;
+      let bestWeight = -1;
+
+      for (const h of row.items) {
+        const res = scoreHeadlineWeighted(h.title);
+        totalScore += res.points;
+        if (res.isSocial || h.sourceType === 'Social') socialCount += 1;
+        if (res.isDilution) hasDilutionRisk = true;
+        const label = detectDriverLabel(h.title);
+        const driverBonus = label && label !== 'Market News' ? 10 : 0;
+        const absWeight = Math.abs(res.points) + driverBonus + (h.link ? 5 : 0);
+        if (absWeight > bestWeight) {
+          bestWeight = absWeight;
+          bestItem = h;
+        }
+      }
+
+      const clampedScore = Math.max(-100, Math.min(100, Math.round(totalScore)));
+      const sentiment: TickerNewsIntel['sentiment'] =
+        clampedScore >= 10 ? 'Bullish' : clampedScore <= -10 ? 'Bearish' : 'Neutral';
+
+      liveIntelMap.set(row.sym, {
+        sentiment,
+        score: clampedScore,
+        newsCount: row.items.length,
+        socialMentions: socialCount,
+        hasDilutionRisk,
+        topHeadline: bestItem?.title.slice(0, 140) || null,
+        topHeadlineUrl: bestItem?.link || null,
+        driverLabel: bestItem ? detectDriverLabel(bestItem.title) : null,
+        newsPublisher: bestItem?.publisher || null,
+        updatedAt: now,
+      });
+    }
+  } catch {
+    // silently keep cached news
+  } finally {
+    directNewsRefreshing = false;
+  }
+}
+
+function computeSetupScore(input: {
+  changePct: number;
+  relVolume: number;
+  newsScore: number;
+  hasDilutionRisk: boolean;
+  plan: {
+    reward1Pct: number;
+    distanceToDipPct: number;
+    nearDip: boolean;
+    nearHigh: boolean;
+    riskRewardRatio: number;
+  };
+}): { setupScore: number; stage: 'At Dip' | 'Early' | 'Building' | 'Extended' } {
+  const { changePct, relVolume, newsScore, hasDilutionRisk, plan } = input;
+  let score = 20;
+
+  // 1) Remaining room up to Sell High from current price (NOT how much it already ran!)
+  score += Math.min(34, Math.max(0, plan.reward1Pct * 2.1));
+
+  // 2) Proximity to structural Buy Dip support
+  if (plan.distanceToDipPct <= 1.8) score += 24;
+  else if (plan.distanceToDipPct <= 3.5) score += 16;
+  else if (plan.distanceToDipPct <= 6) score += 8;
+  else score -= 8;
+
+  // 3) Quiet accumulation / early volume build
+  if (changePct >= -4 && changePct <= 4.5) {
+    score += relVolume >= 1.2 ? 16 : 8;
+  } else if (changePct > 4.5 && changePct <= 8) {
+    score -= 6;
+  } else if (changePct > 8 && changePct <= 15) {
+    score -= 18;
+  } else if (changePct > 15) {
+    score -= 30;
+  }
+
+  // 4) Penalize stocks already sitting near resistance / Sell High
+  if (plan.nearHigh) score -= 18;
+
+  // 5) Real verified live news & social catalyst score
+  if (newsScore > 0) score += Math.min(18, Math.round(newsScore / 3.5));
+  else if (newsScore < 0) score += Math.max(-24, Math.round(newsScore / 2.5));
+  if (hasDilutionRisk) score -= 25;
+
+  // 6) Risk/reward quality
+  score += Math.min(10, Math.max(0, Math.round(plan.riskRewardRatio * 3)));
+
+  const setupScore = Math.max(0, Math.min(100, Math.round(score)));
+  const stage: 'At Dip' | 'Early' | 'Building' | 'Extended' =
+    changePct >= 8 || plan.nearHigh
+      ? 'Extended'
+      : plan.nearDip
+      ? 'At Dip'
+      : changePct >= -3.5 && changePct <= 3.5
+      ? 'Early'
+      : 'Building';
+
+  return { setupScore, stage };
+}
+
+function computePlan(
+  priceEur: number,
+  candles: CandlePoint[],
+  volatilityHintPct?: number,
+  newsScore = 0
+) {
+  const safePrice = Math.max(priceEur, 0.01);
+  let atr: number | null = null;
+  let swingLow = safePrice * 0.94;
+  let swingHigh = safePrice * 1.1;
+
+  if (candles.length >= 8) {
+    const trs: number[] = [];
+    for (let i = 1; i < candles.length; i++) {
+      const prev = candles[i - 1];
+      const curr = candles[i];
+      trs.push(
+        Math.max(
+          curr.high - curr.low,
+          Math.abs(curr.high - prev.close),
+          Math.abs(curr.low - prev.close)
+        )
+      );
+    }
+    const slice = trs.slice(-24);
+    atr = slice.reduce((a, b) => a + b, 0) / slice.length;
+
+    // Multi-day structural support (dip) & resistance (high)
+    const lookback = candles.slice(-80);
+    const lowsSorted = lookback.map((c) => c.low).filter((v) => v > 0).sort((a, b) => a - b);
+    const highsSorted = lookback.map((c) => c.high).filter((v) => v > 0).sort((a, b) => b - a);
+    const q15Idx = Math.min(lowsSorted.length - 1, Math.floor(lowsSorted.length * 0.15));
+    const q10HighIdx = Math.min(highsSorted.length - 1, Math.floor(highsSorted.length * 0.1));
+    if (lowsSorted.length > 0) swingLow = lowsSorted[q15Idx];
+    if (highsSorted.length > 0) swingHigh = highsSorted[q10HighIdx];
+  }
+
+  const fallbackVol = safePrice * Math.min(Math.max((volatilityHintPct ?? 5.5) / 100, 0.03), 0.14);
+  const vol = atr && atr > 0 ? Math.min(Math.max(atr * 2.2, safePrice * 0.025), safePrice * 0.15) : fallbackVol;
+
+  // Buy Dip: anchor near structural support, capped reasonably below live price (or at price if already sitting on support)
+  let rawDip = Math.min(swingLow * 1.01, safePrice * 0.995);
+  rawDip = Math.max(rawDip, safePrice * 0.84);
+  const buyDipEur = roundPrice(rawDip);
+
+  // News factor modestly adjusts Sell High resistance headroom (-5% to +6%)
+  const newsMult = 1 + Math.max(-0.05, Math.min(0.06, newsScore / 1500));
+  const baseHigh = Math.max(swingHigh * 0.99, safePrice + vol * 1.4, buyDipEur * 1.055);
+  const sellHighEur = roundPrice(Math.min(baseHigh * newsMult, buyDipEur * 1.48));
+  const target2Eur = roundPrice(Math.max(sellHighEur + vol * 1.1, sellHighEur * 1.06));
+  const stopLossEur = roundPrice(Math.max(buyDipEur - vol * 0.65, buyDipEur * 0.88));
+
+  const spreadEur = Math.max(0, roundPrice(sellHighEur - buyDipEur));
+  const spreadPct = buyDipEur > 0 ? Math.round(((sellHighEur - buyDipEur) / buyDipEur) * 1000) / 10 : 0;
+  const distanceToDipPct = buyDipEur > 0 ? Math.round(((safePrice - buyDipEur) / buyDipEur) * 1000) / 10 : 0;
+
+  const riskPct = ((buyDipEur - stopLossEur) / Math.max(buyDipEur, 0.0001)) * 100;
+  const reward1Pct = ((sellHighEur - safePrice) / safePrice) * 100;
+  const reward2Pct = ((target2Eur - safePrice) / safePrice) * 100;
+
+  return {
+    entryEur: roundPrice(safePrice),
+    buyDipEur,
+    sellHighEur,
+    stopLossEur,
+    target1Eur: sellHighEur,
+    target2Eur,
+    spreadEur,
+    spreadPct,
+    distanceToDipPct,
+    nearDip: distanceToDipPct <= 2.8,
+    nearHigh: safePrice >= sellHighEur * 0.96,
+    riskPct: Math.round(riskPct * 10) / 10,
+    reward1Pct: Math.round(reward1Pct * 10) / 10,
+    reward2Pct: Math.round(reward2Pct * 10) / 10,
+    riskRewardRatio: riskPct > 0 ? Math.round((spreadPct / riskPct) * 100) / 100 : 0,
+  };
+}
+
+function buildQuoteAndCandlesFromYahoo(
+  symbol: string,
+  result: any,
+  fx: { eurPerUsd: number; eurPerGbp: number }
+): { quote: StockQuoteServer; candles: CandlePoint[] } {
+  const meta = result?.meta || {};
+  const currency = String(meta.currency || 'USD');
+  const mult = currencyToEurMultiplier(currency, fx);
+
+  const timestamps: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
+  const q = result?.indicators?.quote?.[0] || {};
+  const opens: Array<number | null> = Array.isArray(q.open) ? q.open : [];
+  const highs: Array<number | null> = Array.isArray(q.high) ? q.high : [];
+  const lows: Array<number | null> = Array.isArray(q.low) ? q.low : [];
+  const closes: Array<number | null> = Array.isArray(q.close) ? q.close : [];
+  const volumes: Array<number | null> = Array.isArray(q.volume) ? q.volume : [];
+
+  const candles: CandlePoint[] = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    const o = opens[i];
+    const h = highs[i];
+    const l = lows[i];
+    const c = closes[i];
+    if (o == null || h == null || l == null || c == null) continue;
+    if (!Number.isFinite(o) || !Number.isFinite(c) || c <= 0) continue;
+    candles.push({
+      time: Math.floor(timestamps[i]),
+      open: roundPrice(o * mult),
+      high: roundPrice(h * mult),
+      low: roundPrice(l * mult),
+      close: roundPrice(c * mult),
+      volume: Math.max(0, Math.round(Number(volumes[i] || 0))),
+    });
+  }
+
+  const lastCandle = candles[candles.length - 1];
+  const priceNative = Number(meta.regularMarketPrice ?? (lastCandle ? lastCandle.close / mult : 0));
+  const priceEur = roundPrice(priceNative * mult);
+
+  let prevCloseEur = 0;
+  if (candles.length > 1) {
+    const lastDayStr = new Date(candles[candles.length - 1].time * 1000).toISOString().slice(0, 10);
+    for (let i = candles.length - 2; i >= 0; i--) {
+      const dayStr = new Date(candles[i].time * 1000).toISOString().slice(0, 10);
+      if (dayStr < lastDayStr) {
+        prevCloseEur = candles[i].close;
+        break;
+      }
+    }
+  }
+  const metaPrevClose = Number(meta.regularMarketPreviousClose ?? meta.previousClose);
+  if (Number.isFinite(metaPrevClose) && metaPrevClose > 0) {
+    prevCloseEur = roundPrice(metaPrevClose * mult);
+  } else if (prevCloseEur <= 0) {
+    const fallbackPrev = Number(meta.chartPreviousClose ?? (candles[0]?.open ? candles[0].open / mult : priceNative));
+    prevCloseEur = roundPrice(fallbackPrev * mult);
+  }
+
+  const changePct = prevCloseEur > 0 ? Math.round(((priceEur - prevCloseEur) / prevCloseEur) * 10000) / 100 : 0;
+  const dayHighEur = roundPrice(Number(meta.regularMarketDayHigh ?? (lastCandle ? lastCandle.high / mult : priceNative)) * mult);
+  const dayLowEur = roundPrice(Number(meta.regularMarketDayLow ?? (lastCandle ? lastCandle.low / mult : priceNative)) * mult);
+  const volume = Math.max(0, Math.round(Number(meta.regularMarketVolume ?? 0)));
+
+  let avgVolume = Number(meta.averageDailyVolume10Day || meta.averageDailyVolume3Month || 0);
+  if (!Number.isFinite(avgVolume) || avgVolume <= 0) {
+    const dayTotals = new Map<string, number>();
+    for (const c of candles) {
+      const dayKey = new Date(c.time * 1000).toISOString().slice(0, 10);
+      dayTotals.set(dayKey, (dayTotals.get(dayKey) || 0) + c.volume);
+    }
+    const vals = Array.from(dayTotals.values()).filter((v) => v > 0);
+    avgVolume = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : Math.max(volume, 1);
+  }
+  const relVolume = avgVolume > 0 ? Math.round((volume / avgVolume) * 100) / 100 : 1;
+
+  const stateRaw = String(meta.marketState || '').toUpperCase();
+  const marketState: StockQuoteServer['marketState'] =
+    stateRaw === 'PRE' || stateRaw === 'PREPRE'
+      ? 'PRE'
+      : stateRaw === 'REGULAR'
+      ? 'REGULAR'
+      : stateRaw === 'POST' || stateRaw === 'POSTPOST'
+      ? 'POST'
+      : stateRaw === 'CLOSED'
+      ? 'CLOSED'
+      : 'UNKNOWN';
+
+  const universe = UNIVERSE_MAP.get(symbol);
+  const anomalyTags: string[] = [];
+  if (Math.abs(changePct) >= 8) anomalyTags.push('High Move');
+  else if (Math.abs(changePct) >= 4) anomalyTags.push('Active Swing');
+  if (relVolume >= 2) anomalyTags.push('Volume Spike');
+  else if (relVolume >= 1.35) anomalyTags.push('Rising Vol');
+  if (marketState === 'PRE') anomalyTags.push('Pre-Market');
+  if (marketState === 'POST') anomalyTags.push('After-Hours');
+  if (priceEur <= 5) anomalyTags.push('Under €5');
+
+  const intel = getTickerIntel(symbol);
+  const newsBoost = intel.score >= 15 ? Math.min(18, Math.round(intel.score / 4)) : intel.score <= -15 ? Math.max(-18, Math.round(intel.score / 4)) : 0;
+  const momentumScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        Math.max(0, changePct * 3.2) +
+          Math.min(30, relVolume * 12) +
+          (Math.abs(dayHighEur - dayLowEur) / Math.max(priceEur, 0.01)) * 160 +
+          newsBoost
+      )
+    )
+  );
+
+  const plan = computePlan(priceEur, candles, undefined, intel.score);
+  const { setupScore, stage } = computeSetupScore({
+    changePct,
+    relVolume,
+    newsScore: intel.score,
+    hasDilutionRisk: intel.hasDilutionRisk,
+    plan,
+  });
+  const exchangeName = String(meta.exchangeName || meta.fullExchangeName || 'US');
+  const baseRisk =
+    universe?.baseRisk ||
+    (priceEur < 3 || Math.abs(changePct) > 10 ? 'Extreme' : priceEur < 10 ? 'High' : 'Moderate');
+  const riskRating: StockQuoteServer['riskRating'] = intel.hasDilutionRisk ? 'Extreme' : baseRisk;
+
+  const high52wNative = Number(meta.fiftyTwoWeekHigh);
+  const low52wNative = Number(meta.fiftyTwoWeekLow);
+  const high52wEur = Number.isFinite(high52wNative) && high52wNative > 0 ? roundPrice(high52wNative * mult) : null;
+  const low52wEur = Number.isFinite(low52wNative) && low52wNative > 0 ? roundPrice(low52wNative * mult) : null;
+  const upside52wPct =
+    high52wEur && priceEur > 0 ? Math.round(((high52wEur - priceEur) / priceEur) * 1000) / 10 : null;
+
+  const quote: StockQuoteServer = {
+    symbol,
+    name: String(meta.shortName || meta.longName || universe?.fallbackName || symbol).slice(0, 60),
+    exchange: exchangeName,
+    region: detectRegion(symbol, exchangeName, currency),
+    sector: universe?.sector || 'Small-Cap',
+    currency,
+    priceNative: roundPrice(priceNative),
+    priceEur,
+    prevCloseEur,
+    changeEur: Math.round((priceEur - prevCloseEur) * 10000) / 10000,
+    changePct,
+    prePostPriceEur: null,
+    prePostChangePct: null,
+    dayHighEur,
+    dayLowEur,
+    volume,
+    avgVolume: Math.round(avgVolume),
+    relVolume,
+    marketCapEur: null,
+    marketState,
+    t212Status: universe?.t212Status || 'Check T212',
+    riskRating,
+    riskNote:
+      intel.hasDilutionRisk
+        ? 'Recent news mentions offering/dilution/halt risk — use strict stops.'
+        : universe?.riskNote ||
+          'Smaller equities under €20 can gap abruptly on news or share offerings. Confirm spread and T212 availability before trading.',
+    anomalyTags,
+    momentumScore,
+    setupScore,
+    stage,
+    newsSentiment: intel.sentiment,
+    newsScore: intel.score,
+    newsCount: intel.newsCount,
+    socialMentions: intel.socialMentions,
+    topHeadline: intel.topHeadline,
+    topHeadlineUrl: intel.topHeadlineUrl,
+    driverLabel: intel.driverLabel,
+    newsPublisher: intel.newsPublisher,
+    high52wEur,
+    low52wEur,
+    upside52wPct,
+    ...computeAnalystFields(symbol, priceNative, priceEur, mult),
+    ...computeShortTermFields(symbol, priceEur, dayHighEur, dayLowEur, mult),
+    plan,
+    updatedAt: Date.now(),
+    dataSource: 'live_yahoo',
+  };
+
+  return { quote, candles };
+}
+
+function buildQuoteFromScreenerItem(
+  item: DiscoveredScreenerItem,
+  fx: { eurPerUsd: number; eurPerGbp: number }
+): StockQuoteServer {
+  const mult = currencyToEurMultiplier(item.currency, fx);
+  const priceEur = roundPrice(item.priceNative * mult);
+  const prevCloseEur = roundPrice((item.prevCloseNative || item.priceNative) * mult);
+  const dayHighEur = roundPrice((item.dayHighNative || item.priceNative) * mult);
+  const dayLowEur = roundPrice((item.dayLowNative || item.priceNative) * mult);
+  const changePct = Math.round(item.changePct * 100) / 100;
+  const avgVol = Math.max(item.avgVolume || 0, 1);
+  const relVolume = item.avgVolume >= 10_000 ? Math.min(99, Math.round((item.volume / avgVol) * 100) / 100) : 1;
+  const marketCapEur = item.marketCap && item.marketCap > 0 ? Math.round(item.marketCap * mult) : null;
+  const universe = UNIVERSE_MAP.get(item.symbol);
+  const rangePct = priceEur > 0 ? (Math.abs(dayHighEur - dayLowEur) / priceEur) * 100 : 4.5;
+
+  const anomalyTags: string[] = [item.sourceTag];
+  if (relVolume >= 2) anomalyTags.push('Volume Spike');
+  else if (relVolume >= 1.3) anomalyTags.push('Rising Vol');
+  if (priceEur <= 5) anomalyTags.push('Under €5');
+
+  const intel = getTickerIntel(item.symbol);
+  const newsBoost = intel.score >= 15 ? Math.min(18, Math.round(intel.score / 4)) : intel.score <= -15 ? Math.max(-18, Math.round(intel.score / 4)) : 0;
+  const momentumScore = Math.max(
+    0,
+    Math.min(100, Math.round(Math.max(0, changePct * 3.2) + Math.min(30, relVolume * 12) + rangePct * 1.6 + newsBoost))
+  );
+
+  const plan = computePlan(priceEur, [], rangePct, intel.score);
+  const { setupScore, stage } = computeSetupScore({
+    changePct,
+    relVolume,
+    newsScore: intel.score,
+    hasDilutionRisk: intel.hasDilutionRisk,
+    plan,
+  });
+  const baseRisk =
+    universe?.baseRisk ||
+    (priceEur < 3 || Math.abs(changePct) > 10 ? 'Extreme' : priceEur < 10 ? 'High' : 'Moderate');
+  const riskRating: StockQuoteServer['riskRating'] = intel.hasDilutionRisk ? 'Extreme' : baseRisk;
+
+  const high52wEur = item.high52wNative && item.high52wNative > 0 ? roundPrice(item.high52wNative * mult) : null;
+  const low52wEur = item.low52wNative && item.low52wNative > 0 ? roundPrice(item.low52wNative * mult) : null;
+  const upside52wPct =
+    high52wEur && priceEur > 0 ? Math.round(((high52wEur - priceEur) / priceEur) * 1000) / 10 : null;
+
+  return {
+    symbol: item.symbol,
+    name: item.name.slice(0, 60) || universe?.fallbackName || item.symbol,
+    exchange: item.exchange || 'US',
+    region: detectRegion(item.symbol, item.exchange || 'US', item.currency || 'USD'),
+    sector: universe?.sector || (item.sourceTag === 'Small-Cap' ? 'Small-Cap' : 'Equity'),
+    currency: item.currency || 'USD',
+    priceNative: roundPrice(item.priceNative),
+    priceEur,
+    prevCloseEur,
+    changeEur: Math.round((priceEur - prevCloseEur) * 10000) / 10000,
+    changePct,
+    prePostPriceEur: null,
+    prePostChangePct: null,
+    dayHighEur,
+    dayLowEur,
+    volume: Math.max(0, Math.round(item.volume || 0)),
+    avgVolume: Math.round(avgVol),
+    relVolume,
+    marketCapEur,
+    marketState: item.marketState || 'UNKNOWN',
+    t212Status:
+      universe?.t212Status || (marketCapEur && marketCapEur >= 250_000_000 ? 'Likely Invest' : 'Check T212'),
+    riskRating,
+    riskNote:
+      intel.hasDilutionRisk
+        ? 'Recent news mentions offering/dilution/halt risk — use strict stops.'
+        : universe?.riskNote ||
+          'Verify exact availability, live spread, and share dilution history before placing an order.',
+    anomalyTags,
+    momentumScore,
+    setupScore,
+    stage,
+    newsSentiment: intel.sentiment,
+    newsScore: intel.score,
+    newsCount: intel.newsCount,
+    socialMentions: intel.socialMentions,
+    topHeadline: intel.topHeadline,
+    topHeadlineUrl: intel.topHeadlineUrl,
+    driverLabel: intel.driverLabel,
+    newsPublisher: intel.newsPublisher,
+    high52wEur,
+    low52wEur,
+    upside52wPct,
+    ...computeAnalystFields(item.symbol, item.priceNative, priceEur, mult),
+    ...computeShortTermFields(item.symbol, priceEur, dayHighEur, dayLowEur, mult),
+    plan,
+    updatedAt: Date.now(),
+    dataSource: 'live_yahoo',
+  };
+}
+
+async function discoverLiveMarketStocks(): Promise<{
+  items: DiscoveredScreenerItem[];
+  trendingSymbols: string[];
+}> {
+  if (Date.now() - discoveryCache.fetchedAt < 30_000 && discoveryCache.items.length > 0) {
+    return { items: discoveryCache.items, trendingSymbols: discoveryCache.trendingSymbols };
+  }
+
+  const screenerDefs: Array<{ id: string; tag: string; count: number }> = [
+    { id: 'small_cap_gainers', tag: 'Small-Cap', count: 25 },
+    { id: 'aggressive_small_caps', tag: 'Small-Cap', count: 25 },
+    { id: 'most_actives', tag: 'Most Active', count: 25 },
+    { id: 'day_gainers', tag: 'Day Gainer', count: 25 },
+  ];
+
+  const bySymbol = new Map<string, DiscoveredScreenerItem>();
+  let trendingSymbols: string[] = [];
+
+  await Promise.all([
+    ...screenerDefs.map(async (def) => {
+      try {
+        const url = `https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds=${def.id}&count=${def.count}`;
+        const json = await fetchJsonWithTimeout(url, 6000);
+        const rawQuotes: any[] = json?.finance?.result?.[0]?.quotes || [];
+        for (const q of rawQuotes) {
+          if (q.quoteType && String(q.quoteType).toUpperCase() !== 'EQUITY') continue;
+          const sym = sanitizeSymbol(String(q.symbol || ''));
+          if (!isValidEquitySymbol(sym)) continue;
+          const price = Number(q.regularMarketPrice);
+          if (!Number.isFinite(price) || price <= 0) continue;
+          const vol = Number(q.regularMarketVolume || 0);
+          const avgV = Number(q.averageDailyVolume3Month || q.averageDailyVolume10Day || 0);
+          if (vol < 25_000 && avgV < 50_000) continue;
+          if (!bySymbol.has(sym)) {
+            bySymbol.set(sym, {
+              symbol: sym,
+              name: String(q.shortName || q.longName || sym),
+              exchange: String(q.exchange || 'US'),
+              currency: String(q.currency || 'USD'),
+              priceNative: price,
+              prevCloseNative: Number(q.regularMarketPreviousClose || price),
+              changePct: Number(q.regularMarketChangePercent || 0),
+              dayHighNative: Number(q.regularMarketDayHigh || price),
+              dayLowNative: Number(q.regularMarketDayLow || price),
+              high52wNative: Number.isFinite(Number(q.fiftyTwoWeekHigh)) && Number(q.fiftyTwoWeekHigh) > 0 ? Number(q.fiftyTwoWeekHigh) : null,
+              low52wNative: Number.isFinite(Number(q.fiftyTwoWeekLow)) && Number(q.fiftyTwoWeekLow) > 0 ? Number(q.fiftyTwoWeekLow) : null,
+              volume: vol,
+              avgVolume: avgV,
+              marketCap: Number.isFinite(Number(q.marketCap)) ? Number(q.marketCap) : null,
+              marketState: (() => {
+                const raw = String(q.marketState || '').toUpperCase();
+                if (raw === 'PRE' || raw === 'PREPRE') return 'PRE';
+                if (raw === 'REGULAR') return 'REGULAR';
+                if (raw === 'POST' || raw === 'POSTPOST') return 'POST';
+                if (raw === 'CLOSED') return 'CLOSED';
+                return 'UNKNOWN';
+              })(),
+              sourceTag: def.tag,
+            });
+          }
+        }
+      } catch {
+        // continue with other screeners
+      }
+    }),
+    (async () => {
+      try {
+        const json = await fetchJsonWithTimeout(
+          'https://query1.finance.yahoo.com/v1/finance/trending/US',
+          5000
+        );
+        const list: any[] = json?.finance?.result?.[0]?.quotes || [];
+        trendingSymbols = list
+          .map((x) => sanitizeSymbol(String(x.symbol || '')))
+          .filter(isValidEquitySymbol)
+          .slice(0, 18);
+      } catch {
+        // ignore
+      }
+    })(),
+  ]);
+
+  const items = Array.from(bySymbol.values());
+  if (items.length > 0 || trendingSymbols.length > 0) {
+    discoveryCache = { items, trendingSymbols, fetchedAt: Date.now() };
+  }
+  return { items: discoveryCache.items, trendingSymbols: discoveryCache.trendingSymbols };
+}
+
+async function fetchYahooQuote(
+  symbol: string,
+  fx: { eurPerUsd: number; eurPerGbp: number }
+): Promise<StockQuoteServer | null> {
+  const cached = quoteCache.get(symbol);
+  if (cached && Date.now() - cached.fetchedAt < 1500) {
+    return cached.quote;
+  }
+  const existing = inFlightQuotes.get(symbol);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+        symbol
+      )}?range=10d&interval=1h&includePrePost=true`;
+      const json = await fetchJsonWithTimeout(url, 5000);
+      const result = json?.chart?.result?.[0];
+      if (!result) return cached?.quote || null;
+      const { quote } = buildQuoteAndCandlesFromYahoo(symbol, result, fx);
+      if (!quote.priceEur || quote.priceEur <= 0) return cached?.quote || null;
+      quoteCache.set(symbol, { quote, fetchedAt: Date.now() });
+      return quote;
+    } catch {
+      return cached?.quote || null;
+    } finally {
+      inFlightQuotes.delete(symbol);
+    }
+  })();
+
+  inFlightQuotes.set(symbol, task);
+  return task;
+}
+
+async function fetchYahooChart(
+  symbol: string,
+  interval: string,
+  fx: { eurPerUsd: number; eurPerGbp: number }
+): Promise<{ quote: StockQuoteServer; candles: CandlePoint[] }> {
+  const rangeMap: Record<string, string> = {
+    '1m': '1d',
+    '5m': '5d',
+    '15m': '5d',
+    '1h': '1mo',
+    '1d': '6mo',
+  };
+  const safeInterval = rangeMap[interval] ? interval : '5m';
+  const range = rangeMap[safeInterval];
+  const cacheKey = `${symbol}:${safeInterval}`;
+  const cached = chartCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 2500) {
+    return { quote: cached.quote, candles: cached.candles };
+  }
+  const existing = inFlightCharts.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+        symbol
+      )}?range=${range}&interval=${safeInterval}&includePrePost=${safeInterval === '1d' ? 'false' : 'true'}`;
+      const json = await fetchJsonWithTimeout(url, 6000);
+      const result = json?.chart?.result?.[0];
+      if (!result) {
+        if (cached) return { quote: cached.quote, candles: cached.candles };
+        throw new Error(`No market data returned for ${symbol}`);
+      }
+      const built = buildQuoteAndCandlesFromYahoo(symbol, result, fx);
+      chartCache.set(cacheKey, { ...built, fetchedAt: Date.now() });
+      quoteCache.set(symbol, { quote: built.quote, fetchedAt: Date.now() });
+      return built;
+    } finally {
+      inFlightCharts.delete(cacheKey);
+    }
+  })();
+
+  inFlightCharts.set(cacheKey, task);
+  return task;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIdx = 0;
+  async function run() {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => run()));
+  return results;
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/<[^>]+>/g, '')
+    .trim();
+}
+
+function classifyHeadlineSentiment(text: string): 'Bullish' | 'Neutral' | 'Bearish' {
+  const t = text.toLowerCase();
+  const bullWords = ['surge', 'jump', 'soar', 'rally', 'beat', 'approval', 'contract', 'deal', 'upgrade', 'breakout', 'record', 'growth', 'profit', 'launch', 'win', 'buy', 'boost', 'partnership'];
+  const bearWords = ['drop', 'plunge', 'fall', 'miss', 'offering', 'dilution', 'lawsuit', 'downgrade', 'cut', 'loss', 'recall', 'halt', 'delay', 'crash', 'probe', 'sell', 'warning'];
+  let score = 0;
+  for (const w of bullWords) if (t.includes(w)) score += 1;
+  for (const w of bearWords) if (t.includes(w)) score -= 1;
+  if (score > 0) return 'Bullish';
+  if (score < 0) return 'Bearish';
+  return 'Neutral';
+}
+
+interface ParsedRssItem {
+  title: string;
+  link: string;
+  publisher: string;
+  publishedAt: string;
+  sourceType: 'News' | 'Social' | 'Filing';
+  sentiment: 'Bullish' | 'Neutral' | 'Bearish';
+}
+
+function parseRssItems(xml: string, fallbackPublisher: string, maxItems = 12): ParsedRssItem[] {
+  const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+  return itemMatches
+    .slice(0, maxItems)
+    .map((block) => {
+      const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
+      const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
+      const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+      const sourceMatch = block.match(/<source[^>]*>([\s\S]*?)<\/source>/);
+      const title = decodeHtmlEntities(titleMatch?.[1] || '');
+      const link = decodeHtmlEntities(linkMatch?.[1] || '');
+      const publisher = decodeHtmlEntities(sourceMatch?.[1] || fallbackPublisher);
+      const publishedAt = pubDateMatch?.[1]?.trim() || new Date().toUTCString();
+      const lower = title.toLowerCase();
+      const sourceType: 'News' | 'Social' | 'Filing' =
+        lower.includes('8-k') || lower.includes('10-q') || lower.includes('sec') || lower.includes('offering')
+          ? 'Filing'
+          : lower.includes('reddit') || lower.includes('stocktwits') || lower.includes('wallstreetbets') || lower.includes('pennystocks') || lower.includes('retail') || lower.includes('meme')
+          ? 'Social'
+          : 'News';
+      return {
+        title,
+        link: /^https?:\/\//i.test(link) ? link : '',
+        publisher,
+        publishedAt,
+        sourceType,
+        sentiment: classifyHeadlineSentiment(title),
+      };
+    })
+    .filter((n) => n.title.length > 0);
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+function parseJsonBody(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Buffer.isBuffer(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string' || Buffer.isBuffer(raw)) {
+    try {
+      const parsed = JSON.parse(raw.toString('utf8'));
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+const jsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  // Vercel serverless may pre-parse JSON req.body before invoking the handler.
+  if (req.body !== undefined && req.body !== null) {
+    req.body = parseJsonBody(req.body);
+    next();
+    return;
+  }
+  jsonParser(req, res, next);
+});
+
+// Security headers (iframe-safe — do NOT set X-Frame-Options)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+// ---- Server-side Fixed App PIN Auth (async scrypt + timingSafeEqual + HMAC session token) ----
+const PIN_REGEX = /^\d{4,8}$/;
+const PIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const PIN_RATE_WINDOW_MS = 60_000;
+const PIN_MAX_FAILS = 5;
+
+// Pre-computed salted scrypt verifier for the fixed app access PIN (no plaintext stored).
+// Setting process.env.APP_PIN in Secrets automatically overrides this default verifier.
+const DEFAULT_PIN_SALT = 'e26cd45595b074362013a3908cad63ef';
+const DEFAULT_PIN_HASH = Buffer.from(
+  '88dfc63a4ac8a72e59b518110be32329ba11138985dca2c45d5a52311713c03c2bdb4ab94d70abab36b90c0b7a20921a33c2e6b4037fcd2d44c1ce288518a31c',
+  'hex'
+);
+const SESSION_SECRET =
+  process.env.APP_SESSION_SECRET ||
+  crypto
+    .createHmac('sha256', DEFAULT_PIN_HASH)
+    .update(`${process.env.APP_PIN || ''}:${process.env.VERCEL_PROJECT_ID || 'bellwatch-session-v1'}`)
+    .digest('hex');
+const pinRateMap = new Map<string, { fails: number; resetAt: number }>();
+
+function hashPinAsync(pin: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(pin, salt, 64, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
+}
+
+async function verifyPinValue(candidate: string): Promise<boolean> {
+  const rawEnvPin = (process.env.APP_PIN || '').trim().replace(/^["']|["']$/g, '').trim();
+  if (PIN_REGEX.test(rawEnvPin)) {
+    const salt = 'bellwatch_env_salt_v1';
+    const [expected, actual] = await Promise.all([
+      hashPinAsync(rawEnvPin, salt),
+      hashPinAsync(candidate, salt),
+    ]);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  }
+  const actual = await hashPinAsync(candidate, DEFAULT_PIN_SALT);
+  if (actual.length !== DEFAULT_PIN_HASH.length) return false;
+  return crypto.timingSafeEqual(DEFAULT_PIN_HASH, actual);
+}
+
+function issuePinToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({ exp: Date.now() + PIN_SESSION_TTL_MS, nonce: crypto.randomBytes(8).toString('hex') })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyPinToken(token: string): boolean {
+  if (!token || !token.includes('.')) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return false;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: number };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function getRateState(ip: string) {
+  const now = Date.now();
+  const entry = pinRateMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    const fresh = { fails: 0, resetAt: now + PIN_RATE_WINDOW_MS };
+    pinRateMap.set(ip, fresh);
+    return fresh;
+  }
+  return entry;
+}
+
+function requirePinAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  let token = '';
+  if (authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else if (typeof req.query.pinToken === 'string') {
+    token = req.query.pinToken.trim();
+  }
+  if (!verifyPinToken(token)) {
+    res.status(401).json({ error: 'App is locked. Enter your PIN to continue.' });
+    return;
+  }
+  next();
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, timestamp: Date.now() });
+});
+
+app.get('/api/auth/pin-status', (_req, res) => {
+  res.json({ configured: true });
+});
+
+app.post('/api/auth/pin-verify', async (req, res) => {
+  try {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const rate = getRateState(ip);
+    if (rate.fails >= PIN_MAX_FAILS) {
+      const waitSec = Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000));
+      res.setHeader('Retry-After', String(waitSec));
+      res.status(429).json({ error: `Too many tries. Wait ${waitSec}s and try again.` });
+      return;
+    }
+    const bodyObj = parseJsonBody(req.body);
+    const rawPin =
+      typeof bodyObj.pin === 'string' || typeof bodyObj.pin === 'number'
+        ? String(bodyObj.pin).trim()
+        : '';
+    const valid = PIN_REGEX.test(rawPin) ? await verifyPinValue(rawPin) : false;
+    if (!valid) {
+      rate.fails += 1;
+      const remaining = Math.max(0, PIN_MAX_FAILS - rate.fails);
+      res.status(401).json({
+        error: remaining > 0 ? `Wrong PIN. ${remaining} tries left.` : 'Too many tries. Wait 60s.',
+      });
+      return;
+    }
+    pinRateMap.delete(ip);
+    res.json({ ok: true, token: issuePinToken() });
+  } catch (err) {
+    console.error('PIN verify error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Unable to verify PIN right now. Please try again.' });
+    }
+  }
+});
+
+app.post('/api/auth/pin-logout', (_req, res) => {
+  res.json({ ok: true });
+});
+
+// Protect all market & scanner endpoints behind the verified PIN token
+app.use('/api/market', requirePinAuth);
+app.use('/api/scanner', requirePinAuth);
+
+app.get('/api/market/quotes', async (req, res) => {
+  try {
+    const maxPriceEur = Math.max(0.5, Math.min(500, Number(req.query.maxPriceEur || 20)));
+    const extraSymbolsRaw = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const extraSymbols = extraSymbolsRaw
+      .split(',')
+      .map(sanitizeSymbol)
+      .filter(Boolean)
+      .slice(0, 28);
+
+    const [fx, discovered] = await Promise.all([getFxRates(), discoverLiveMarketStocks()]);
+    const mergedMap = new Map<string, StockQuoteServer>();
+
+    // First populate fast live screener discoveries (real Yahoo data!)
+    for (const item of discovered.items) {
+      const q = buildQuoteFromScreenerItem(item, fx);
+      if (q.priceEur > 0 && q.priceEur <= maxPriceEur) {
+        mergedMap.set(q.symbol, q);
+      }
+    }
+
+    // Also pull our curated liquid T212 universe + trending + user-requested symbols
+    const symbolsToFetch = new Set<string>(SCANNER_UNIVERSE.map((u) => u.symbol));
+    for (const s of discovered.trendingSymbols) symbolsToFetch.add(s);
+    for (const s of extraSymbols) symbolsToFetch.add(s);
+
+    // Avoid duplicate chart requests for symbols we just pulled fresh from screeners (unless priority)
+    const prioritySet = new Set(extraSymbols);
+    const allNeeded = Array.from(symbolsToFetch).filter(
+      (sym) => prioritySet.has(sym) || !mergedMap.has(sym)
+    );
+
+    // Return cached live quotes instantly, and refresh at most 18 stale symbols per request to keep latency low
+    const nowMs = Date.now();
+    const toRefresh: string[] = [];
+    for (const sym of allNeeded) {
+      const cached = quoteCache.get(sym);
+      if (cached && cached.quote.priceEur > 0 && cached.quote.priceEur <= maxPriceEur) {
+        mergedMap.set(sym, cached.quote);
+      }
+      const isStale = !cached || nowMs - cached.fetchedAt >= 1500;
+      if (isStale && (prioritySet.has(sym) || toRefresh.length < 18)) {
+        toRefresh.push(sym);
+      }
+    }
+
+    if (toRefresh.length > 0) {
+      const fetched = await mapWithConcurrency(toRefresh.slice(0, 24), 6, (sym) => fetchYahooQuote(sym, fx));
+      for (const q of fetched) {
+        if (q && q.priceEur > 0 && q.priceEur <= maxPriceEur) {
+          mergedMap.set(q.symbol, q);
+        }
+      }
+    }
+
+    const filtered = Array.from(mergedMap.values());
+    filtered.sort((a, b) => b.setupScore - a.setupScore || b.plan.reward1Pct - a.plan.reward1Pct);
+
+    res.json({
+      quotes: filtered,
+      totalScanned: symbolsToFetch.size + discovered.items.length,
+      totalReturned: filtered.length,
+      excludedAboveMax: 0,
+      maxPriceEur,
+      eurPerUsd: Math.round(fx.eurPerUsd * 10000) / 10000,
+      fxLive: fx.live,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to load live market quotes.',
+    });
+  }
+});
+
+app.get('/api/market/chart/:symbol', async (req, res) => {
+  try {
+    const symbol = sanitizeSymbol(String(req.params.symbol || ''));
+    if (!symbol) {
+      res.status(400).json({ error: 'Invalid ticker symbol.' });
+      return;
+    }
+    const interval = typeof req.query.interval === 'string' ? req.query.interval : '5m';
+    const fx = await getFxRates();
+    const [{ quote, candles }] = await Promise.all([
+      fetchYahooChart(symbol, interval, fx),
+      ensureAnalystTarget(symbol),
+      ensureShortTermStats(symbol),
+    ]);
+    const mult = currencyToEurMultiplier(quote.currency, fx);
+    const enrichedQuote: StockQuoteServer = {
+      ...quote,
+      ...computeAnalystFields(symbol, quote.priceNative, quote.priceEur, mult),
+      ...computeShortTermFields(symbol, quote.priceEur, quote.dayHighEur, quote.dayLowEur, mult),
+    };
+    res.json({
+      symbol,
+      interval,
+      quote: enrichedQuote,
+      candles,
+      eurPerUsd: Math.round(fx.eurPerUsd * 10000) / 10000,
+      fxLive: fx.live,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to load candlestick data.',
+    });
+  }
+});
+
+app.get('/api/market/news/:symbol', async (req, res) => {
+  const symbol = sanitizeSymbol(String(req.params.symbol || ''));
+  if (!symbol) {
+    res.status(400).json({ error: 'Invalid ticker symbol.' });
+    return;
+  }
+  try {
+    const [yahooRss, googleRss] = await Promise.allSettled([
+      fetchTextWithTimeout(
+        `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(symbol)}&region=US&lang=en-US`,
+        6000
+      ),
+      fetchTextWithTimeout(
+        `https://news.google.com/rss/search?q=${encodeURIComponent(symbol + ' stock')}&hl=en-US&gl=US&ceid=US:en`,
+        6000
+      ),
+    ]);
+
+    const seen = new Set<string>();
+    const combined: ParsedRssItem[] = [];
+    for (const [resItem, label] of [
+      [yahooRss, 'Yahoo Finance'],
+      [googleRss, 'Google News'],
+    ] as const) {
+      if (resItem.status === 'fulfilled') {
+        for (const item of parseRssItems(resItem.value, label, 10)) {
+          const key = item.title.toLowerCase().slice(0, 60);
+          if (!seen.has(key)) {
+            seen.add(key);
+            combined.push(item);
+          }
+        }
+      }
+    }
+
+    res.json({
+      symbol,
+      items: combined.slice(0, 12).map((item, idx) => ({ id: `${symbol}_${idx}`, ...item })),
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch headline feed right now.',
+      items: [],
+    });
+  }
+});
+
+app.get('/api/market/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const rawSymbols = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+  const symbols = rawSymbols
+    .split(',')
+    .map(sanitizeSymbol)
+    .filter(Boolean)
+    .slice(0, 16);
+
+  if (symbols.length === 0) {
+    res.write(`data: ${JSON.stringify({ type: 'ready', quotes: [], ts: Date.now() })}\n\n`);
+  }
+
+  let closed = false;
+  let ticking = false;
+  const isServerless = Boolean(process.env.VERCEL);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    closed = true;
+    clearInterval(intervalId);
+    if (timeoutId) clearTimeout(timeoutId);
+  };
+
+  const pushTick = async () => {
+    if (closed || ticking || symbols.length === 0) return;
+    ticking = true;
+    try {
+      const fx = await getFxRates();
+      const quotes = await mapWithConcurrency(symbols, 6, (sym) => fetchYahooQuote(sym, fx));
+      const valid = quotes.filter((q): q is StockQuoteServer => q !== null && q.priceEur > 0);
+      if (!closed && !res.writableEnded && !res.destroyed && valid.length > 0) {
+        res.write(`data: ${JSON.stringify({ type: 'quotes', quotes: valid, ts: Date.now() })}\n\n`);
+      }
+    } catch {
+      // keep SSE open for next tick
+    } finally {
+      ticking = false;
+    }
+  };
+
+  res.write('retry: 1500\n\n');
+  const intervalId = setInterval(() => {
+    if (closed) {
+      cleanup();
+      return;
+    }
+    void pushTick();
+  }, 1000);
+
+  if (isServerless) {
+    timeoutId = setTimeout(() => {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    }, 8_000);
+  }
+
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+  await pushTick();
+});
+
+// Zero-quota, 100% reliable live multi-source web, news, social & screener ingestion endpoint
+app.post('/api/scanner/ingest', async (req, res) => {
+  try {
+    const bodyObj = parseJsonBody(req.body);
+    const maxPriceEur = Math.max(1, Math.min(20, Number(bodyObj.maxPriceEur || 20)));
+    const focusTopic = typeof bodyObj.focus === 'string' ? bodyObj.focus.trim().slice(0, 100) : '';
+    const cacheKey = `${maxPriceEur}:${focusTopic.toLowerCase()}`;
+    const cached = ingestCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 15000) {
+      res.json(cached.payload);
+      return;
+    }
+
+    const [fx, discovered] = await Promise.all([getFxRates(), discoverLiveMarketStocks()]);
+
+    // Collect top sub-€20 candidates across live screeners + curated universe
+    const candidateMap = new Map<string, StockQuoteServer>();
+    for (const item of discovered.items) {
+      const q = buildQuoteFromScreenerItem(item, fx);
+      if (q.priceEur > 0 && q.priceEur <= maxPriceEur) {
+        candidateMap.set(q.symbol, q);
+      }
+    }
+    for (const entry of SCANNER_UNIVERSE.slice(0, 16)) {
+      const cachedQ = quoteCache.get(entry.symbol)?.quote;
+      if (cachedQ && cachedQ.priceEur <= maxPriceEur && !candidateMap.has(entry.symbol)) {
+        candidateMap.set(entry.symbol, cachedQ);
+      }
+    }
+
+    const candidates = Array.from(candidateMap.values())
+      .sort((a, b) => {
+        const scoreA = a.momentumScore + (a.relVolume >= 1.5 ? 20 : 0);
+        const scoreB = b.momentumScore + (b.relVolume >= 1.5 ? 20 : 0);
+        return scoreB - scoreA;
+      })
+      .slice(0, 12);
+
+    const tickerBatch = candidates.map((c) => c.symbol).join(',');
+    const newsQuery = focusTopic
+      ? `(${focusTopic}) stock (earnings OR FDA OR contract OR news) when:2d`
+      : `(small cap OR penny stock) (FDA OR contract OR earnings OR upgrade OR launch) when:2d`;
+    const socialQuery = focusTopic
+      ? `(pennystocks OR wallstreetbets OR stocktwits) ${focusTopic} stock when:3d`
+      : `(pennystocks OR wallstreetbets OR stocktwits) trending stock when:3d`;
+
+    const [yahooMultiRss, catalystRss, socialRss] = await Promise.allSettled([
+      tickerBatch
+        ? fetchTextWithTimeout(
+            `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(tickerBatch)}&region=US&lang=en-US`,
+            6000
+          )
+        : Promise.resolve(''),
+      fetchTextWithTimeout(
+        `https://news.google.com/rss/search?q=${encodeURIComponent(newsQuery)}&hl=en-US&gl=US&ceid=US:en`,
+        6000
+      ),
+      fetchTextWithTimeout(
+        `https://news.google.com/rss/search?q=${encodeURIComponent(socialQuery)}&hl=en-US&gl=US&ceid=US:en`,
+        6000
+      ),
+    ]);
+
+    const tickerNews = yahooMultiRss.status === 'fulfilled' ? parseRssItems(yahooMultiRss.value, 'Yahoo Finance', 20) : [];
+    const catalystNews = catalystRss.status === 'fulfilled' ? parseRssItems(catalystRss.value, 'Google News', 10) : [];
+    const socialNews = socialRss.status === 'fulfilled' ? parseRssItems(socialRss.value, 'Social Web', 8) : [];
+
+    // Fetch real per-ticker headlines in parallel so every card has verifiable live news
+    const focusLower = focusTopic.toLowerCase();
+    const sortedCandidates = [...candidates].sort((a, b) => {
+      if (!focusLower) return 0;
+      const aMatch = `${a.symbol} ${a.name} ${a.sector}`.toLowerCase().includes(focusLower) ? 1 : 0;
+      const bMatch = `${b.symbol} ${b.name} ${b.sector}`.toLowerCase().includes(focusLower) ? 1 : 0;
+      return bMatch - aMatch;
+    });
+    const top6 = sortedCandidates.slice(0, 6);
+
+    const perTickerNews = await mapWithConcurrency(top6, 6, async (q) => {
+      const [yRes, gRes] = await Promise.allSettled([
+        fetchTextWithTimeout(
+          `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(q.symbol)}&region=US&lang=en-US`,
+          4500
+        ),
+        fetchTextWithTimeout(
+          `https://news.google.com/rss/search?q=${encodeURIComponent(
+            focusTopic ? `${q.symbol} ${focusTopic} stock` : `${q.symbol} stock news`
+          )}&hl=en-US&gl=US&ceid=US:en`,
+          4500
+        ),
+      ]);
+      const items: ParsedRssItem[] = [];
+      if (yRes.status === 'fulfilled') items.push(...parseRssItems(yRes.value, 'Yahoo Finance', 4));
+      if (gRes.status === 'fulfilled') items.push(...parseRssItems(gRes.value, 'Google News', 4));
+      return { symbol: q.symbol, items };
+    });
+    const perTickerMap = new Map<string, ParsedRssItem[]>();
+    for (const row of perTickerNews) perTickerMap.set(row.symbol, row.items);
+
+    const allFetchedHeadlines = [
+      ...tickerNews,
+      ...catalystNews,
+      ...socialNews,
+      ...perTickerNews.flatMap((r) => r.items),
+    ];
+
+    const anomalies = top6.map((q) => {
+      const symLower = q.symbol.toLowerCase();
+      const firstWord = q.name.toLowerCase().split(/[\s,]+/)[0];
+      const directItems = perTickerMap.get(q.symbol) || [];
+      const broadMatched = [...tickerNews, ...catalystNews, ...socialNews].filter((h) => {
+        const lower = h.title.toLowerCase();
+        return (
+          new RegExp(`\\b${symLower.replace(/[^a-z0-9]/g, '')}\\b`, 'i').test(h.title) ||
+          (firstWord.length >= 4 && lower.includes(firstWord))
+        );
+      });
+      const seenH = new Set<string>();
+      const matchedHeadlines: ParsedRssItem[] = [];
+      for (const h of [...directItems, ...broadMatched]) {
+        const key = h.title.toLowerCase().slice(0, 60);
+        if (!seenH.has(key)) {
+          seenH.add(key);
+          matchedHeadlines.push(h);
+        }
+      }
+
+      const bestHeadline = focusLower
+        ? matchedHeadlines.find((h) => h.title.toLowerCase().includes(focusLower)) || matchedHeadlines[0]
+        : matchedHeadlines[0];
+      const isEarly = q.changePct >= -2 && q.changePct <= 2.5;
+      const sentiment: 'Bullish' | 'Mixed' | 'Bearish' = bestHeadline
+        ? bestHeadline.sentiment === 'Bullish'
+          ? 'Bullish'
+          : bestHeadline.sentiment === 'Bearish'
+          ? 'Bearish'
+          : 'Mixed'
+        : q.changePct >= 3
+        ? 'Bullish'
+        : q.changePct <= -3
+        ? 'Bearish'
+        : 'Mixed';
+
+      const riskWarnings: string[] = [];
+      if (q.priceEur < 2) riskWarnings.push('Sub-€2 volatility & wide spread');
+      if (q.changePct >= 8) riskWarnings.push('Already extended — pullback risk');
+      if (q.relVolume >= 2) riskWarnings.push(`Unusual volume (${q.relVolume.toFixed(1)}x)`);
+      if (riskWarnings.length === 0) riskWarnings.push(q.riskRating === 'Extreme' ? 'Fast intraday reversals' : 'Standard small-cap swings');
+
+      const sourcesChecked = ['Yahoo Screeners', 'Yahoo Finance RSS', 'Google News'];
+      if (matchedHeadlines.some((h) => h.sourceType === 'Social')) sourcesChecked.push('Reddit / Stocktwits');
+
+      return {
+        symbol: q.symbol,
+        companyName: q.name,
+        estimatedPriceEur: q.priceEur,
+        catalystHeadline: bestHeadline
+          ? bestHeadline.title.slice(0, 160)
+          : isEarly
+          ? `${q.symbol} trading near ${q.priceEur.toFixed(2)} € (${q.relVolume.toFixed(2)}x avg volume)`
+          : `${q.symbol} ${q.changePct >= 0 ? 'up' : 'down'} ${Math.abs(q.changePct).toFixed(2)}% on ${q.relVolume.toFixed(2)}x normal volume`,
+        sourceSummary: bestHeadline
+          ? `Reported by ${bestHeadline.publisher} · Live price €${q.priceEur.toFixed(q.priceEur < 1 ? 4 : 2)} (${q.changePct >= 0 ? '+' : ''}${q.changePct.toFixed(2)}%).`
+          : `Active in live ${q.anomalyTags.join(', ')} feeds · Range today €${q.dayLowEur.toFixed(2)} – €${q.dayHighEur.toFixed(2)}.`,
+        sourcesChecked,
+        sentiment,
+        riskLevel: q.riskRating,
+        riskWarnings: riskWarnings.slice(0, 2),
+        t212Note: `${q.t212Status} · ${q.exchange}`,
+        exitIdea: `Safety stop €${q.plan.stopLossEur} · Goal 1 €${q.plan.target1Eur} · Goal 2 €${q.plan.target2Eur}`,
+        citationUrls: (bestHeadline?.link ? [bestHeadline.link, ...matchedHeadlines.map((h) => h.link)] : matchedHeadlines.map((h) => h.link))
+          .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx)
+          .slice(0, 2),
+      };
+    });
+
+    const sourceList: Array<{ url: string; title?: string }> = [];
+    const seenUrls = new Set<string>();
+    for (const h of [...catalystNews, ...socialNews, ...allFetchedHeadlines]) {
+      if (h.link && !seenUrls.has(h.link)) {
+        seenUrls.add(h.link);
+        sourceList.push({ url: h.link, title: h.title.slice(0, 90) });
+      }
+      if (sourceList.length >= 12) break;
+    }
+
+    const activeNames = anomalies.slice(0, 3).map((a) => a.symbol).join(', ');
+    const payload = {
+      scannedAt: new Date().toISOString(),
+      marketBrief:
+        anomalies.length > 0
+          ? `${candidates.length} active stocks under €${maxPriceEur}${activeNames ? ` led by ${activeNames}` : ''} matched with ${allFetchedHeadlines.length} live news & social headlines.`
+          : `Checked live screeners & news feeds under €${maxPriceEur}.`,
+      anomalies,
+      sources: sourceList,
+      eurPerUsd: Math.round(fx.eurPerUsd * 10000) / 10000,
+    };
+
+    ingestCache.set(cacheKey, { payload, fetchedAt: Date.now() });
+    res.json(payload);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Live feed scan failed.',
+    });
+  }
+});
+
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const errObj = err as { type?: string; status?: number };
+  if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+    res.status(400).json({ error: 'Invalid request body.' });
+    return;
+  }
+  console.error('API error:', err);
+  res.status(500).json({ error: 'Server error. Please try again.' });
+});
+
+let backgroundIntelStarted = false;
+export function startBackgroundIntel() {
+  if (backgroundIntelStarted || process.env.VERCEL) return;
+  backgroundIntelStarted = true;
+  // Defer background enrichment slightly so initial page loads & Vite transforms stay instant
+  setTimeout(() => {
+    void refreshLiveNewsIntel();
+    setInterval(() => {
+      void refreshLiveNewsIntel();
+    }, 60_000);
+
+    setInterval(() => {
+      void refreshDirectTickerNewsBatch();
+    }, 20_000);
+
+    void refreshAnalystTargets();
+    setInterval(() => {
+      void refreshAnalystTargets();
+    }, 60_000);
+
+    void refreshShortTermStats();
+    setInterval(() => {
+      void refreshShortTermStats();
+    }, 45_000);
+  }, 2_000);
+}
+
+export { app };
+
+export default function handler(req: express.Request, res: express.Response) {
+  try {
+    return app(req, res);
+  } catch (err) {
+    console.error('API handler error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Server error. Please try again.' });
+    }
+  }
+}
