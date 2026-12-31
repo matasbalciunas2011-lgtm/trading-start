@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSymbol(symbol) {
+      return symbol is string && symbol.size() >= 1 && symbol.size() <= 16 && symbol.matches('^[A-Z0-9.\\-]{1,16}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPosition(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'name', 'status', 'shares',
+          'entryPriceEur', 'stopLossEur', 'target1Eur', 'target2Eur',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'name', 'status', 'shares',
+          'entryPriceEur', 'stopLossEur', 'target1Eur', 'target2Eur',
+          'exitPriceEur', 'realizedPnlEur', 'notes',
+          'createdAt', 'updatedAt', 'closedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidSymbol(data.symbol)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.status in ['open', 'closed']
+        && data.shares is number && data.shares > 0 && data.shares <= 1000000
+        && data.entryPriceEur is number && data.entryPriceEur > 0 && data.entryPriceEur <= 10000
+        && data.stopLossEur is number && data.stopLossEur > 0 && data.stopLossEur <= 10000
+        && data.target1Eur is number && data.target1Eur > 0 && data.target1Eur <= 10000
+        && data.target2Eur is number && data.target2Eur > 0 && data.target2Eur <= 10000
+        && (!('exitPriceEur' in data) || (data.exitPriceEur is number && data.exitPriceEur > 0 && data.exitPriceEur <= 10000))
+        && (!('realizedPnlEur' in data) || (data.realizedPnlEur is number && data.realizedPnlEur >= -1000000 && data.realizedPnlEur <= 1000000))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('closedAt' in data) || data.closedAt is timestamp);
+    }
+
+    function isValidAlertRule(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'condition', 'threshold',
+          'label', 'active', 'triggered', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'condition', 'threshold',
+          'label', 'active', 'triggered', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidSymbol(data.symbol)
+        && data.condition in ['price_above', 'price_below', 'change_pct_above', 'rel_volume_above']
+        && data.threshold is number && data.threshold >= -1000 && data.threshold <= 10000
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.active is bool
+        && data.triggered is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatchItem(data, userId) {
+      return data.keys().hasAll(['ownerId', 'symbol', 'addedAt'])
+        && data.keys().hasOnly(['ownerId', 'symbol', 'addedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidSymbol(data.symbol)
+        && data.addedAt is timestamp;
+    }
+
+    function isValidDemoAccount(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'startingBalanceEur', 'cashBalanceEur', 'realizedPnlEur',
+          'tradesCount', 'winsCount', 'lossesCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'startingBalanceEur', 'cashBalanceEur', 'realizedPnlEur',
+          'tradesCount', 'winsCount', 'lossesCount', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.startingBalanceEur is number && data.startingBalanceEur >= 1 && data.startingBalanceEur <= 10000000
+        && data.cashBalanceEur is number && data.cashBalanceEur >= 0 && data.cashBalanceEur <= 10000000
+        && data.realizedPnlEur is number && data.realizedPnlEur >= -10000000 && data.realizedPnlEur <= 10000000
+        && data.tradesCount is number && data.tradesCount >= 0 && data.tradesCount <= 100000
+        && data.winsCount is number && data.winsCount >= 0 && data.winsCount <= 100000
+        && data.lossesCount is number && data.lossesCount >= 0 && data.lossesCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/account/{docId} {
+      allow get: if isOwner(userId) && docId == 'profile';
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && docId == 'profile'
+        && isValidDemoAccount(incoming(), userId)
+        && incoming().tradesCount == 0
+        && incoming().winsCount == 0
+        && incoming().lossesCount == 0
+        && incoming().realizedPnlEur == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && docId == 'profile'
+        && isValidDemoAccount(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Execute or close/refund a demo trade
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'cashBalanceEur', 'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount', 'updatedAt'
+          ])
+          ||
+          // Action: Set custom starting balance / reset demo account
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'startingBalanceEur', 'cashBalanceEur', 'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount', 'updatedAt'
+          ])
+        );
+    }
+
+    match /users/{userId}/positions/{positionId} {
+      allow get: if isOwner(userId) && isValidId(positionId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(positionId)
+        && isValidPosition(incoming(), userId)
+        && incoming().status == 'open'
+        && !('exitPriceEur' in incoming())
+        && !('realizedPnlEur' in incoming())
+        && !('closedAt' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(positionId)
+        && isValidPosition(incoming(), userId)
+        && existing().status == 'open'
+        && incoming().ownerId == existing().ownerId
+        && incoming().symbol == existing().symbol
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit risk/target levels on an open position
+          (incoming().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'shares', 'stopLossEur', 'target1Eur', 'target2Eur', 'notes', 'updatedAt'
+            ]))
+          ||
+          // Action: Close an open position (terminal transition)
+          (incoming().status == 'closed'
+            && ('exitPriceEur' in incoming())
+            && ('realizedPnlEur' in incoming())
+            && incoming().closedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'exitPriceEur', 'realizedPnlEur', 'notes', 'closedAt', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isVerified() && isOwner(userId) && isValidId(positionId);
+    }
+
+    match /users/{userId}/alerts/{alertId} {
+      allow get: if isOwner(userId) && isValidId(alertId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(alertId)
+        && isValidAlertRule(incoming(), userId)
+        && incoming().triggered == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(alertId)
+        && isValidAlertRule(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().symbol == existing().symbol
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'condition', 'threshold', 'label', 'active', 'triggered', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isOwner(userId) && isValidId(alertId);
+    }
+
+    match /users/{userId}/watchlist/{symbol} {
+      allow get: if isOwner(userId) && isValidSymbol(symbol);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidSymbol(symbol)
+        && isValidWatchItem(incoming(), userId)
+        && incoming().symbol == symbol
+        && incoming().addedAt == request.time;
+
+      allow delete: if isVerified() && isOwner(userId) && isValidSymbol(symbol);
+    }
+  }
+}

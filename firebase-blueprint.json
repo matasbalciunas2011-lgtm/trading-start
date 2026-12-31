@@ -1,0 +1,257 @@
+{
+  "entities": {
+    "Position": {
+      "title": "Position",
+      "description": "A user's open or closed day-trade stock position (max 1-2 day target hold).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning authenticated user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Stock ticker symbol (e.g. SOUN, PLUG, RKLB).",
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9.\\-]{1,16}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Company display name.",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the position.",
+          "enum": ["open", "closed"]
+        },
+        "shares": {
+          "type": "number",
+          "description": "Number of shares held (supports fractional shares on Trading 212)."
+        },
+        "entryPriceEur": {
+          "type": "number",
+          "description": "Entry share price in EUR."
+        },
+        "stopLossEur": {
+          "type": "number",
+          "description": "Stop-loss exit price in EUR."
+        },
+        "target1Eur": {
+          "type": "number",
+          "description": "Primary profit target price in EUR."
+        },
+        "target2Eur": {
+          "type": "number",
+          "description": "Secondary stretch profit target price in EUR."
+        },
+        "exitPriceEur": {
+          "type": "number",
+          "description": "Actual exit share price in EUR when closed."
+        },
+        "realizedPnlEur": {
+          "type": "number",
+          "description": "Realized profit or loss in EUR when closed."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional trade plan or catalyst notes.",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when position was opened."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when position was last updated."
+        },
+        "closedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when position was closed."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "name",
+        "status",
+        "shares",
+        "entryPriceEur",
+        "stopLossEur",
+        "target1Eur",
+        "target2Eur",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AlertRule": {
+      "title": "AlertRule",
+      "description": "A real-time price, momentum, or pre-market breakout alert rule.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning authenticated user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Stock ticker symbol.",
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9.\\-]{1,16}$"
+        },
+        "condition": {
+          "type": "string",
+          "description": "Trigger condition type.",
+          "enum": ["price_above", "price_below", "change_pct_above", "rel_volume_above"]
+        },
+        "threshold": {
+          "type": "number",
+          "description": "Numeric trigger threshold in EUR, percent, or volume ratio."
+        },
+        "label": {
+          "type": "string",
+          "description": "Short human-readable alert label.",
+          "maxLength": 120
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the alert rule is actively monitored."
+        },
+        "triggered": {
+          "type": "boolean",
+          "description": "Whether the alert has already fired."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when alert rule was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when alert rule was updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "condition",
+        "threshold",
+        "label",
+        "active",
+        "triggered",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WatchItem": {
+      "title": "WatchItem",
+      "description": "A ticker saved to the user's watchlist for sub-€20 breakout monitoring.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning authenticated user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Stock ticker symbol.",
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9.\\-]{1,16}$"
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when ticker was added."
+        }
+      },
+      "required": ["ownerId", "symbol", "addedAt"]
+    },
+    "DemoAccount": {
+      "title": "DemoAccount",
+      "description": "A user's personal server-side demo trading account balance and performance statistics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning authenticated user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "startingBalanceEur": {
+          "type": "number",
+          "description": "Baseline starting balance in EUR set by the user."
+        },
+        "cashBalanceEur": {
+          "type": "number",
+          "description": "Available uninvested demo cash balance in EUR."
+        },
+        "realizedPnlEur": {
+          "type": "number",
+          "description": "Total realized profit or loss across closed demo trades in EUR."
+        },
+        "tradesCount": {
+          "type": "number",
+          "description": "Total number of closed demo trades."
+        },
+        "winsCount": {
+          "type": "number",
+          "description": "Number of closed demo trades with positive P&L."
+        },
+        "lossesCount": {
+          "type": "number",
+          "description": "Number of closed demo trades with negative P&L."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when demo account was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when demo account was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "startingBalanceEur",
+        "cashBalanceEur",
+        "realizedPnlEur",
+        "tradesCount",
+        "winsCount",
+        "lossesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/account/{docId}": {
+      "schema": { "$ref": "DemoAccount" },
+      "description": "Private demo trading account balance and statistics owned by the user."
+    },
+    "/users/{userId}/positions/{positionId}": {
+      "schema": { "$ref": "Position" },
+      "description": "Private open and closed day-trade positions owned by the user."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "AlertRule" },
+      "description": "Private price and pre-market breakout alert rules owned by the user."
+    },
+    "/users/{userId}/watchlist/{symbol}": {
+      "schema": { "$ref": "WatchItem" },
+      "description": "Private pinned sub-€20 watchlist tickers owned by the user."
+    }
+  }
+}
