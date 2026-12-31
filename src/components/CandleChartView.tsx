@@ -152,7 +152,7 @@ export function CandleChartView({
     void fetchChartData(symbol, interval, false);
     const pollId = window.setInterval(() => {
       void fetchChartData(symbol, interval, true);
-    }, 500);
+    }, 5_000);
     return () => window.clearInterval(pollId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, interval]);

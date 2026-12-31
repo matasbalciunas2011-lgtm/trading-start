@@ -221,15 +221,14 @@ function BellwatchApp() {
     for (const p of positions) if (p.status === 'open') set.add(p.symbol);
     for (const a of alerts) if (a.active && !a.triggered) set.add(a.symbol);
     for (const w of watchlist) set.add(w);
-    // Add top active symbols in stable order so SSE stays open without reconnecting
-    if (set.size < 28 && quotes.length > 0) {
-      const candidates = quotes
-        .map((q) => q.symbol)
-        .filter((s) => !set.has(s))
-        .slice(0, 28 - set.size);
-      for (const s of candidates) set.add(s);
+    // Add top active symbols in stable order so SSE stays lightweight and never reconnects needlessly
+    if (set.size < 16 && quotes.length > 0) {
+      for (const q of quotes) {
+        if (set.size >= 16) break;
+        set.add(q.symbol);
+      }
     }
-    return Array.from(set).slice(0, 28).sort();
+    return Array.from(set).slice(0, 16).sort();
   }, [selectedSymbol, positions, alerts, watchlist, quotes]);
 
   useEffect(() => {
@@ -270,13 +269,13 @@ function BellwatchApp() {
     [maxPriceEur, pinUnlocked]
   );
 
-  // Silent full-market discovery refresh every 1 second (zero artificial delay)
+  // Full-market discovery refresh every 3 seconds (active tickers still stream live every 1s via SSE)
   useEffect(() => {
     if (!pinUnlocked) return;
     void fetchQuotes(quotesMapRef.current.size > 0);
     const id = window.setInterval(() => {
       void fetchQuotes(true);
-    }, 1000);
+    }, 3000);
     return () => window.clearInterval(id);
   }, [fetchQuotes, pinUnlocked]);
 
@@ -364,10 +363,24 @@ function BellwatchApp() {
         if (incoming.length === 0) return;
 
         const map = new Map<string, StockQuote>(quotesMapRef.current);
-        for (const q of incoming) map.set(q.symbol, q);
-        quotesMapRef.current = map;
-        setQuotes(Array.from(map.values()));
-        evaluateAlertsAgainstQuotes(map);
+        let changed = false;
+        for (const q of incoming) {
+          const prev = map.get(q.symbol);
+          if (
+            !prev ||
+            prev.priceEur !== q.priceEur ||
+            prev.changePct !== q.changePct ||
+            prev.volume !== q.volume
+          ) {
+            map.set(q.symbol, q);
+            changed = true;
+          }
+        }
+        if (changed) {
+          quotesMapRef.current = map;
+          setQuotes(Array.from(map.values()));
+          evaluateAlertsAgainstQuotes(map);
+        }
         setLastUpdatedAt(Date.now());
       } catch {
         // ignore
@@ -645,22 +658,36 @@ function BellwatchApp() {
     setAiEnabled((v) => !v);
   }, [user, openAuth]);
 
+  const openPositionsRef = useRef(openPositions);
+  const topAiPicksRef = useRef(topAiPicks);
+  const accountReturnPctRef = useRef(accountReturnPct);
+  const executeAiBuyRef = useRef(executeAiBuy);
+  const pushAiLogRef = useRef(pushAiLog);
+  openPositionsRef.current = openPositions;
+  topAiPicksRef.current = topAiPicks;
+  accountReturnPctRef.current = accountReturnPct;
+  executeAiBuyRef.current = executeAiBuy;
+  pushAiLogRef.current = pushAiLog;
+
   // Continuous 1-second AI Trading loop — NEVER stops until the user clicks Stop AI!
   useEffect(() => {
-    if (!pinUnlocked || !aiEnabled || !user || !emailVerifiedState || quotes.length === 0) return;
+    if (!pinUnlocked || !aiEnabled || !user || !emailVerifiedState) return;
 
     const runCycle = async () => {
       if (aiTickBusyRef.current) return;
+      if (quotesMapRef.current.size === 0) return;
       aiTickBusyRef.current = true;
       setLastAiCheckMs(Date.now());
       try {
+        const liveOpen = openPositionsRef.current;
+        const liveReturn = accountReturnPctRef.current;
         // 1) Check all open AI trades for take-profit, breakeven shield, profit ratchet, stop-loss, or bearish/dilution news exit
         const exitDecision = evaluateAiExit(
-          openPositions,
-          quotesMap,
+          liveOpen,
+          quotesMapRef.current,
           peakPricesRef.current,
           aiStrategy,
-          accountReturnPct
+          liveReturn
         );
         if (exitDecision) {
           const pnlEur =
@@ -676,7 +703,7 @@ function BellwatchApp() {
             exitDecision.position.notes
           );
           peakPricesRef.current.delete(exitDecision.position.id);
-          pushAiLog({
+          pushAiLogRef.current({
             action: 'SELL',
             symbol: exitDecision.position.symbol,
             priceEur: exitDecision.exitPriceEur,
@@ -691,13 +718,13 @@ function BellwatchApp() {
 
         // 2) Keep buying top qualifying stocks up to strategy maxOpenPositions (no trade-count limit!)
         if (Date.now() - lastAiBuyMsRef.current < aiStrategyCfg.buyCooldownMs) return;
-        const openAiCount = openPositions.filter(isAiPosition).length;
+        const openAiCount = liveOpen.filter(isAiPosition).length;
         if (openAiCount >= aiStrategyCfg.maxOpenPositions) return;
 
-        const held = new Set(openPositions.map((p) => p.symbol));
-        const pick = topAiPicks.find((p) => !held.has(p.quote.symbol) && p.side === 'BUY');
+        const held = new Set(liveOpen.map((p) => p.symbol));
+        const pick = topAiPicksRef.current.find((p) => !held.has(p.quote.symbol) && p.side === 'BUY');
         if (pick) {
-          await executeAiBuy(pick, false);
+          await executeAiBuyRef.current(pick, false);
         }
       } catch (err) {
         setAiStatusMsg(err instanceof Error ? err.message : 'AI check retrying...');
@@ -715,18 +742,11 @@ function BellwatchApp() {
     pinUnlocked,
     aiEnabled,
     aiStrategy,
-    accountReturnPct,
     user,
     emailVerifiedState,
-    quotes.length,
-    openPositions,
-    quotesMap,
-    topAiPicks,
     aiStrategyCfg.maxOpenPositions,
     aiStrategyCfg.buyCooldownMs,
     aiStrategyCfg.cycleIntervalMs,
-    executeAiBuy,
-    pushAiLog,
   ]);
 
   if (!pinUnlocked) {

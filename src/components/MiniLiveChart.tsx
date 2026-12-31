@@ -55,7 +55,7 @@ export function MiniLiveChart({
 
     const load = async (silent = false) => {
       const cached = CHART_CACHE.get(symbol);
-      if (cached && Date.now() - cached.fetchedAt < 5_000) {
+      if (cached && Date.now() - cached.fetchedAt < 20_000) {
         if (active) {
           setCandles(cached.candles);
           setLoading(false);
@@ -82,7 +82,7 @@ export function MiniLiveChart({
     void load(false);
     const id = window.setInterval(() => {
       void load(true);
-    }, 5_000);
+    }, 20_000);
     return () => {
       active = false;
       window.clearInterval(id);

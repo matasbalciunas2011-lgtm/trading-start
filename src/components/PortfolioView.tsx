@@ -15,6 +15,7 @@ import {
 import { formatEur, formatSignedEur, roundPrice } from '../lib/indicators';
 import {
   AI_STRATEGY_CONFIG,
+  evaluateHoldHorizon,
   getAiRiskState,
   isAiPosition,
   type AiLogEntry,
@@ -727,6 +728,16 @@ export function PortfolioView({
                           >
                             {pos.status === 'open' ? 'HOLDING' : 'SOLD'}
                           </span>
+                          {pos.status === 'open' && (() => {
+                            const liveQ = quotesMap.get(pos.symbol);
+                            if (!liveQ) return null;
+                            const hz = evaluateHoldHorizon(liveQ);
+                            return (
+                              <div className="mt-0.5 text-[9px] font-sans text-zinc-400 whitespace-nowrap">
+                                {hz.horizon === 'HOLD_1H' ? 'Hold 1h+' : '1–2m Scalp'}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2 px-2">
                           <button

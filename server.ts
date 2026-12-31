@@ -1561,7 +1561,7 @@ async function discoverLiveMarketStocks(): Promise<{
   items: DiscoveredScreenerItem[];
   trendingSymbols: string[];
 }> {
-  if (Date.now() - discoveryCache.fetchedAt < 1000 && discoveryCache.items.length > 0) {
+  if (Date.now() - discoveryCache.fetchedAt < 30_000 && discoveryCache.items.length > 0) {
     return { items: discoveryCache.items, trendingSymbols: discoveryCache.trendingSymbols };
   }
 
@@ -1651,7 +1651,7 @@ async function fetchYahooQuote(
   fx: { eurPerUsd: number; eurPerGbp: number }
 ): Promise<StockQuoteServer | null> {
   const cached = quoteCache.get(symbol);
-  if (cached && Date.now() - cached.fetchedAt < 500) {
+  if (cached && Date.now() - cached.fetchedAt < 1500) {
     return cached.quote;
   }
   const existing = inFlightQuotes.get(symbol);
@@ -1696,7 +1696,7 @@ async function fetchYahooChart(
   const range = rangeMap[safeInterval];
   const cacheKey = `${symbol}:${safeInterval}`;
   const cached = chartCache.get(cacheKey);
-  if (cached && Date.now() - cached.fetchedAt < 500) {
+  if (cached && Date.now() - cached.fetchedAt < 2500) {
     return { quote: cached.quote, candles: cached.candles };
   }
   const existing = inFlightCharts.get(cacheKey);
@@ -1822,40 +1822,45 @@ app.use((_req, res, next) => {
   next();
 });
 
-// ---- Server-side PIN Auth (scrypt + timingSafeEqual + HMAC session token) ----
+// ---- Server-side Fixed App PIN Auth (async scrypt + timingSafeEqual + HMAC session token) ----
 const SESSION_SECRET = process.env.APP_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const PIN_REGEX = /^\d{4,8}$/;
 const PIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const PIN_RATE_WINDOW_MS = 60_000;
 const PIN_MAX_FAILS = 5;
 
-let claimedPinSalt: string | null = null;
-let claimedPinHash: Buffer | null = null;
+// Pre-computed salted scrypt verifier for the fixed app access PIN (no plaintext stored).
+// Setting process.env.APP_PIN in Secrets automatically overrides this default verifier.
+const DEFAULT_PIN_SALT = 'e26cd45595b074362013a3908cad63ef';
+const DEFAULT_PIN_HASH = Buffer.from(
+  '88dfc63a4ac8a72e59b518110be32329ba11138985dca2c45d5a52311713c03c2bdb4ab94d70abab36b90c0b7a20921a33c2e6b4037fcd2d44c1ce288518a31c',
+  'hex'
+);
 const pinRateMap = new Map<string, { fails: number; resetAt: number }>();
 
-function hashPin(pin: string, salt: string): Buffer {
-  return crypto.scryptSync(pin, salt, 64);
+function hashPinAsync(pin: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(pin, salt, 64, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
 }
 
-function isPinConfigured(): boolean {
-  const envPin = (process.env.APP_PIN || '').trim();
-  return envPin.length > 0 || (claimedPinSalt !== null && claimedPinHash !== null);
-}
-
-function verifyPinValue(candidate: string): boolean {
-  const envPin = (process.env.APP_PIN || '').trim();
-  if (envPin.length > 0) {
+async function verifyPinValue(candidate: string): Promise<boolean> {
+  const rawEnvPin = (process.env.APP_PIN || '').trim().replace(/^["']|["']$/g, '').trim();
+  if (PIN_REGEX.test(rawEnvPin)) {
     const salt = 'bellwatch_env_salt_v1';
-    const expected = hashPin(envPin, salt);
-    const actual = hashPin(candidate, salt);
+    const [expected, actual] = await Promise.all([
+      hashPinAsync(rawEnvPin, salt),
+      hashPinAsync(candidate, salt),
+    ]);
+    if (expected.length !== actual.length) return false;
     return crypto.timingSafeEqual(expected, actual);
   }
-  if (claimedPinSalt && claimedPinHash) {
-    const actual = hashPin(candidate, claimedPinSalt);
-    if (actual.length !== claimedPinHash.length) return false;
-    return crypto.timingSafeEqual(claimedPinHash, actual);
-  }
-  return false;
+  const actual = await hashPinAsync(candidate, DEFAULT_PIN_SALT);
+  if (actual.length !== DEFAULT_PIN_HASH.length) return false;
+  return crypto.timingSafeEqual(DEFAULT_PIN_HASH, actual);
 }
 
 function issuePinToken(): string {
@@ -1917,30 +1922,10 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/auth/pin-status', (_req, res) => {
-  res.json({ configured: isPinConfigured() });
+  res.json({ configured: true });
 });
 
-app.post('/api/auth/pin-setup', (req, res) => {
-  if (isPinConfigured()) {
-    res.status(409).json({ error: 'PIN is already configured.' });
-    return;
-  }
-  const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-  if (!PIN_REGEX.test(rawPin)) {
-    res.status(400).json({ error: 'PIN must be 4 to 8 digits.' });
-    return;
-  }
-  const salt = crypto.randomBytes(16).toString('hex');
-  claimedPinSalt = salt;
-  claimedPinHash = hashPin(rawPin, salt);
-  res.json({ ok: true, token: issuePinToken() });
-});
-
-app.post('/api/auth/pin-verify', (req, res) => {
-  if (!isPinConfigured()) {
-    res.status(409).json({ error: 'No PIN configured yet.' });
-    return;
-  }
+app.post('/api/auth/pin-verify', async (req, res) => {
   const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
   const rate = getRateState(ip);
   if (rate.fails >= PIN_MAX_FAILS) {
@@ -1949,8 +1934,12 @@ app.post('/api/auth/pin-verify', (req, res) => {
     res.status(429).json({ error: `Too many tries. Wait ${waitSec}s and try again.` });
     return;
   }
-  const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-  if (!PIN_REGEX.test(rawPin) || !verifyPinValue(rawPin)) {
+  const rawPin =
+    typeof req.body?.pin === 'string' || typeof req.body?.pin === 'number'
+      ? String(req.body.pin).trim()
+      : '';
+  const valid = PIN_REGEX.test(rawPin) ? await verifyPinValue(rawPin) : false;
+  if (!valid) {
     rate.fails += 1;
     const remaining = Math.max(0, PIN_MAX_FAILS - rate.fails);
     res.status(401).json({
@@ -1998,14 +1987,30 @@ app.get('/api/market/quotes', async (req, res) => {
 
     // Avoid duplicate chart requests for symbols we just pulled fresh from screeners (unless priority)
     const prioritySet = new Set(extraSymbols);
-    const chartList = Array.from(symbolsToFetch).filter(
+    const allNeeded = Array.from(symbolsToFetch).filter(
       (sym) => prioritySet.has(sym) || !mergedMap.has(sym)
     );
 
-    const fetched = await mapWithConcurrency(chartList, 8, (sym) => fetchYahooQuote(sym, fx));
-    for (const q of fetched) {
-      if (q && q.priceEur > 0 && q.priceEur <= maxPriceEur) {
-        mergedMap.set(q.symbol, q);
+    // Return cached live quotes instantly, and refresh at most 18 stale symbols per request to keep latency low
+    const nowMs = Date.now();
+    const toRefresh: string[] = [];
+    for (const sym of allNeeded) {
+      const cached = quoteCache.get(sym);
+      if (cached && cached.quote.priceEur > 0 && cached.quote.priceEur <= maxPriceEur) {
+        mergedMap.set(sym, cached.quote);
+      }
+      const isStale = !cached || nowMs - cached.fetchedAt >= 1500;
+      if (isStale && (prioritySet.has(sym) || toRefresh.length < 18)) {
+        toRefresh.push(sym);
+      }
+    }
+
+    if (toRefresh.length > 0) {
+      const fetched = await mapWithConcurrency(toRefresh.slice(0, 24), 6, (sym) => fetchYahooQuote(sym, fx));
+      for (const q of fetched) {
+        if (q && q.priceEur > 0 && q.priceEur <= maxPriceEur) {
+          mergedMap.set(q.symbol, q);
+        }
       }
     }
 
@@ -2124,7 +2129,7 @@ app.get('/api/market/stream', async (req, res) => {
     .split(',')
     .map(sanitizeSymbol)
     .filter(Boolean)
-    .slice(0, 28);
+    .slice(0, 16);
 
   if (symbols.length === 0) {
     res.write(`data: ${JSON.stringify({ type: 'ready', quotes: [], ts: Date.now() })}\n\n`);
@@ -2132,18 +2137,19 @@ app.get('/api/market/stream', async (req, res) => {
 
   let closed = false;
   let ticking = false;
-  req.on('close', () => {
+  const cleanup = () => {
     closed = true;
-  });
+    clearInterval(intervalId);
+  };
 
   const pushTick = async () => {
     if (closed || ticking || symbols.length === 0) return;
     ticking = true;
     try {
       const fx = await getFxRates();
-      const quotes = await mapWithConcurrency(symbols, 10, (sym) => fetchYahooQuote(sym, fx));
+      const quotes = await mapWithConcurrency(symbols, 6, (sym) => fetchYahooQuote(sym, fx));
       const valid = quotes.filter((q): q is StockQuoteServer => q !== null && q.priceEur > 0);
-      if (!closed) {
+      if (!closed && valid.length > 0) {
         res.write(`data: ${JSON.stringify({ type: 'quotes', quotes: valid, ts: Date.now() })}\n\n`);
       }
     } catch {
@@ -2153,19 +2159,17 @@ app.get('/api/market/stream', async (req, res) => {
     }
   };
 
-  await pushTick();
   const intervalId = setInterval(() => {
     if (closed) {
-      clearInterval(intervalId);
+      cleanup();
       return;
     }
     void pushTick();
-  }, 500);
+  }, 1000);
 
-  req.on('close', () => {
-    closed = true;
-    clearInterval(intervalId);
-  });
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+  await pushTick();
 });
 
 // Zero-quota, 100% reliable live multi-source web, news, social & screener ingestion endpoint
@@ -2396,25 +2400,27 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Bellwatch server running on http://localhost:${PORT}`);
-    // Start silent background news & Stocktwits/Reddit sentiment intelligence refresh
-    void refreshLiveNewsIntel();
-    setInterval(() => {
+    // Defer background enrichment slightly so initial page loads & Vite transforms stay instant
+    setTimeout(() => {
       void refreshLiveNewsIntel();
-    }, 10_000);
-    // Start silent fast per-ticker Yahoo RSS rotation (10 tickers every 3s)
-    setInterval(() => {
-      void refreshDirectTickerNewsBatch();
-    }, 3_000);
-    // Start silent background real analyst 12-month target price refresh
-    void refreshAnalystTargets();
-    setInterval(() => {
+      setInterval(() => {
+        void refreshLiveNewsIntel();
+      }, 60_000);
+
+      setInterval(() => {
+        void refreshDirectTickerNewsBatch();
+      }, 20_000);
+
       void refreshAnalystTargets();
-    }, 20_000);
-    // Start silent background real 15m-2d multi-timeframe swing stats refresh
-    void refreshShortTermStats();
-    setInterval(() => {
+      setInterval(() => {
+        void refreshAnalystTargets();
+      }, 60_000);
+
       void refreshShortTermStats();
-    }, 10_000);
+      setInterval(() => {
+        void refreshShortTermStats();
+      }, 45_000);
+    }, 2_000);
   });
 }
 
