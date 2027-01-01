@@ -2720,6 +2720,7 @@ interface ServerAiAccountState {
   lastBuyAtMs: number;
   lastTickAtMs: number | null;
   totalTicks: number;
+  stateUpdatedAtMs?: number;
   lastStatusMsg: string | null;
   openPositions: ServerAiPosition[];
   closedPositions: ServerAiPosition[];
@@ -2746,10 +2747,10 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
   }
 > = {
   scalp5: {
-    label: '5% Goal (Capital Shield)',
+    label: '5% Goal (10 trades)',
     minScoreToBuy: 50,
-    maxOpenPositions: 3,
-    allocationPct: 0.32,
+    maxOpenPositions: 10,
+    allocationPct: 0.1,
     allowExtremeRisk: false,
     stopLossPct: 1.2,
     takeProfitPct: 3.0,
@@ -2757,15 +2758,15 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
     breakevenFloorPct: 0.15,
     trailingArmPct: 1.0,
     trailingDropPct: 0.35,
-    buyCooldownMs: 3_000,
+    buyCooldownMs: 1_000,
     dailyTargetPct: 5,
-    drawdownBrakePct: -1.0,
+    drawdownBrakePct: -100,
   },
   conservative: {
-    label: 'Steady',
+    label: 'Steady (10 trades)',
     minScoreToBuy: 56,
-    maxOpenPositions: 3,
-    allocationPct: 0.3,
+    maxOpenPositions: 10,
+    allocationPct: 0.1,
     allowExtremeRisk: false,
     stopLossPct: 1.5,
     takeProfitPct: 4.0,
@@ -2773,15 +2774,15 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
     breakevenFloorPct: 0.18,
     trailingArmPct: 1.4,
     trailingDropPct: 0.45,
-    buyCooldownMs: 4_000,
+    buyCooldownMs: 1_000,
     dailyTargetPct: 5,
-    drawdownBrakePct: -0.8,
+    drawdownBrakePct: -100,
   },
   balanced: {
-    label: 'Balanced',
+    label: 'Balanced (10 trades)',
     minScoreToBuy: 52,
-    maxOpenPositions: 3,
-    allocationPct: 0.32,
+    maxOpenPositions: 10,
+    allocationPct: 0.1,
     allowExtremeRisk: true,
     stopLossPct: 2.0,
     takeProfitPct: 5.5,
@@ -2789,15 +2790,15 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
     breakevenFloorPct: 0.2,
     trailingArmPct: 1.8,
     trailingDropPct: 0.6,
-    buyCooldownMs: 3_000,
+    buyCooldownMs: 1_000,
     dailyTargetPct: 5,
-    drawdownBrakePct: -1.2,
+    drawdownBrakePct: -100,
   },
   aggressive: {
-    label: 'Fast Movers',
+    label: 'Fast Movers (10 trades)',
     minScoreToBuy: 46,
-    maxOpenPositions: 4,
-    allocationPct: 0.24,
+    maxOpenPositions: 10,
+    allocationPct: 0.1,
     allowExtremeRisk: true,
     stopLossPct: 2.8,
     takeProfitPct: 8.5,
@@ -2805,9 +2806,9 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
     breakevenFloorPct: 0.25,
     trailingArmPct: 2.2,
     trailingDropPct: 0.75,
-    buyCooldownMs: 2_500,
+    buyCooldownMs: 1_000,
     dailyTargetPct: 5,
-    drawdownBrakePct: -1.8,
+    drawdownBrakePct: -100,
   },
 };
 
@@ -2831,7 +2832,7 @@ function roundMoney2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-const AI_OWNER_KEY_RE = /^(pin_desk|u_[a-zA-Z0-9_\-]{1,128})$/;
+const AI_OWNER_KEY_RE = /^u_[a-zA-Z0-9_\-]{1,128}$/;
 
 function createFreshAiAccount(
   accountKey: string,
@@ -2856,6 +2857,7 @@ function createFreshAiAccount(
     lastBuyAtMs: 0,
     lastTickAtMs: null,
     totalTicks: 0,
+    stateUpdatedAtMs: Date.now(),
     lastStatusMsg: null,
     openPositions: [],
     closedPositions: [],
@@ -2942,14 +2944,7 @@ function pushServerAiLog(
   ].slice(0, 50);
 }
 
-function getServerAiRiskState(strategy: ServerAiStrategy, accountReturnPct: number) {
-  const cfg = SERVER_AI_STRATEGY_CONFIG[strategy];
-  if (accountReturnPct >= cfg.dailyTargetPct) {
-    return { sizeMultiplier: 0.75, extraMinScore: 10, tightStopScale: 0.7 };
-  }
-  if (accountReturnPct <= cfg.drawdownBrakePct) {
-    return { sizeMultiplier: 0.7, extraMinScore: 12, tightStopScale: 0.75 };
-  }
+function getServerAiRiskState(_strategy: ServerAiStrategy, _accountReturnPct: number) {
   return { sizeMultiplier: 1, extraMinScore: 0, tightStopScale: 1 };
 }
 
@@ -3092,7 +3087,7 @@ function scoreQuoteForServerAi(
     holdHorizon: horizonInfo.horizon,
     holdLabel: horizonInfo.label,
     reasons: [horizonInfo.label, ...reasons].slice(0, 3),
-    allocationPct: Math.max(0.18, Math.round(cfg.allocationPct * risk.sizeMultiplier * 100) / 100),
+    allocationPct: cfg.allocationPct,
     stopLossEur,
     target1Eur,
     target2Eur,
@@ -3142,6 +3137,7 @@ function executeServerAiClose(
   if (pnlEur > 0) acct.winsCount += 1;
   else if (pnlEur < 0) acct.lossesCount += 1;
   acct.lastStatusMsg = `Sold ${pos.symbol} at €${cleanExit.toFixed(cleanExit < 1 ? 4 : 2)} (${pnlEur >= 0 ? '+' : ''}€${pnlEur.toFixed(2)})`;
+  acct.stateUpdatedAtMs = now;
   pushServerAiLog(acct, {
     action: 'SELL',
     symbol: pos.symbol,
@@ -3169,7 +3165,7 @@ function executeServerAiBuy(
   }
   const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + openValueEur);
   const desiredEur = roundMoney2(equityEur * pick.allocationPct);
-  const minTradeEur = acct.cashBalanceEur >= 15 ? 15 : acct.cashBalanceEur;
+  const minTradeEur = acct.cashBalanceEur >= 5 ? 5 : acct.cashBalanceEur;
   const targetEur = Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
   const entryPriceEur = pick.quote.priceEur;
   const shares = Math.round((targetEur / entryPriceEur) * 10000) / 10000;
@@ -3198,6 +3194,7 @@ function executeServerAiBuy(
   acct.openPositions = [pos, ...acct.openPositions];
   acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
   acct.lastBuyAtMs = now;
+  acct.stateUpdatedAtMs = now;
   acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${pick.quote.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
   pushServerAiLog(acct, {
     action: 'BUY',
@@ -3405,7 +3402,7 @@ function serializeAiState(acct: ServerAiAccountState) {
     if (a.enabled) activeBackgroundCount += 1;
   }
   return {
-    scope: acct.accountKey === 'pin_desk' ? 'shared_pin' : 'user',
+    scope: 'user',
     enabled: acct.enabled,
     strategy: acct.strategy,
     startingBalanceEur: acct.startingBalanceEur,
@@ -3418,6 +3415,7 @@ function serializeAiState(acct: ServerAiAccountState) {
     stoppedAtMs: acct.stoppedAtMs,
     lastTickAtMs: acct.lastTickAtMs,
     totalTicks: acct.totalTicks,
+    stateUpdatedAtMs: acct.stateUpdatedAtMs ?? acct.lastTickAtMs ?? acct.createdAtMs,
     lastStatusMsg: acct.lastStatusMsg,
     openPositions: acct.openPositions,
     closedPositions: acct.closedPositions,
@@ -3436,7 +3434,8 @@ async function resolveAiOwnerId(
       ? req.headers['x-firebase-id-token'].trim()
       : '';
   if (!fbToken) {
-    return 'pin_desk';
+    res.status(401).json({ error: 'Please sign in to access your personal demo account.' });
+    return null;
   }
   const verified = await verifyFirebaseIdToken(fbToken);
   if (!verified) {
@@ -3487,6 +3486,164 @@ app.get('/api/ai/state', createRateLimiter('ai-read', 180, 60_000), async (req, 
   }
 });
 
+function sanitizeHydratedPosition(raw: unknown): ServerAiPosition | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Record<string, unknown>;
+  const symbol = typeof p.symbol === 'string' ? p.symbol.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9.\-]{1,16}$/.test(symbol)) return null;
+  const shares = Number(p.shares);
+  const entryPriceEur = Number(p.entryPriceEur);
+  const stopLossEur = Number(p.stopLossEur);
+  const target1Eur = Number(p.target1Eur);
+  const target2Eur = Number(p.target2Eur);
+  const peakPriceEur = Number(p.peakPriceEur);
+  if (
+    !Number.isFinite(shares) || shares <= 0 || shares > 1_000_000 ||
+    !Number.isFinite(entryPriceEur) || entryPriceEur <= 0 || entryPriceEur > 10_000
+  ) {
+    return null;
+  }
+  const status: 'open' | 'closed' = p.status === 'closed' ? 'closed' : 'open';
+  const out: ServerAiPosition = {
+    id:
+      typeof p.id === 'string' && /^[a-zA-Z0-9_\-]{1,64}$/.test(p.id)
+        ? p.id
+        : `ai_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    symbol,
+    name: typeof p.name === 'string' ? p.name.slice(0, 80) : symbol,
+    status,
+    shares,
+    entryPriceEur,
+    stopLossEur: Number.isFinite(stopLossEur) && stopLossEur > 0 ? Math.min(10_000, stopLossEur) : entryPriceEur * 0.95,
+    target1Eur: Number.isFinite(target1Eur) && target1Eur > 0 ? Math.min(10_000, target1Eur) : entryPriceEur * 1.05,
+    target2Eur: Number.isFinite(target2Eur) && target2Eur > 0 ? Math.min(10_000, target2Eur) : entryPriceEur * 1.1,
+    peakPriceEur: Number.isFinite(peakPriceEur) && peakPriceEur > 0 ? Math.min(10_000, peakPriceEur) : entryPriceEur,
+    holdHorizon: p.holdHorizon === 'HOLD_1H' ? 'HOLD_1H' : 'SCALP',
+    holdLabel: typeof p.holdLabel === 'string' ? p.holdLabel.slice(0, 40) : 'Scalp',
+    notes: typeof p.notes === 'string' ? p.notes.slice(0, 300) : '',
+    createdAtMs: Number.isFinite(Number(p.createdAtMs)) ? Number(p.createdAtMs) : Date.now(),
+    updatedAtMs: Number.isFinite(Number(p.updatedAtMs)) ? Number(p.updatedAtMs) : Date.now(),
+  };
+  if (p.exitPriceEur !== undefined && Number.isFinite(Number(p.exitPriceEur)) && Number(p.exitPriceEur) > 0) {
+    out.exitPriceEur = Math.min(10_000, Number(p.exitPriceEur));
+  }
+  if (p.realizedPnlEur !== undefined && Number.isFinite(Number(p.realizedPnlEur))) {
+    out.realizedPnlEur = Math.max(-10_000_000, Math.min(10_000_000, Number(p.realizedPnlEur)));
+  }
+  if (p.closedAtMs !== undefined && Number.isFinite(Number(p.closedAtMs))) {
+    out.closedAtMs = Number(p.closedAtMs);
+  }
+  return out;
+}
+
+function sanitizeHydratedLog(raw: unknown): ServerAiLogEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const l = raw as Record<string, unknown>;
+  const action = l.action === 'BUY' || l.action === 'SELL' ? l.action : 'INFO';
+  const symbol = typeof l.symbol === 'string' ? l.symbol.trim().toUpperCase().slice(0, 16) : 'AI';
+  const priceEur = Number(l.priceEur);
+  const out: ServerAiLogEntry = {
+    id:
+      typeof l.id === 'string' && /^[a-zA-Z0-9_\-]{1,64}$/.test(l.id)
+        ? l.id
+        : `sal_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    timeMs: Number.isFinite(Number(l.timeMs)) ? Number(l.timeMs) : Date.now(),
+    action,
+    symbol,
+    priceEur: Number.isFinite(priceEur) && priceEur >= 0 ? Math.min(10_000, priceEur) : 0,
+    reason: typeof l.reason === 'string' ? l.reason.slice(0, 240) : '',
+  };
+  if (l.amountEur !== undefined && Number.isFinite(Number(l.amountEur))) {
+    out.amountEur = Math.max(0, Math.min(10_000_000, Number(l.amountEur)));
+  }
+  if (l.pnlEur !== undefined && Number.isFinite(Number(l.pnlEur))) {
+    out.pnlEur = Math.max(-10_000_000, Math.min(10_000_000, Number(l.pnlEur)));
+  }
+  return out;
+}
+
+app.post('/api/ai/hydrate', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    const body = parseJsonBody(req.body);
+    const snap = body.snapshot && typeof body.snapshot === 'object' ? (body.snapshot as Record<string, unknown>) : null;
+    if (!snap) {
+      res.json(serializeAiState(acct));
+      return;
+    }
+
+    const snapTotalTicks = Math.max(0, Math.floor(Number(snap.totalTicks) || 0));
+    const snapTradesCount = Math.max(0, Math.floor(Number(snap.tradesCount) || 0));
+    const snapUpdatedAt = Number.isFinite(Number(snap.stateUpdatedAtMs)) ? Number(snap.stateUpdatedAtMs) : 0;
+    const snapOpen = Array.isArray(snap.openPositions)
+      ? snap.openPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 20)
+      : [];
+    const snapClosed = Array.isArray(snap.closedPositions)
+      ? snap.closedPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 50)
+      : [];
+    const snapLogs = Array.isArray(snap.logs)
+      ? snap.logs.map(sanitizeHydratedLog).filter((l): l is ServerAiLogEntry => l !== null).slice(0, 30)
+      : [];
+
+    const serverIsBrandNew =
+      acct.totalTicks === 0 &&
+      acct.tradesCount === 0 &&
+      acct.openPositions.length === 0 &&
+      acct.closedPositions.length === 0 &&
+      acct.logs.length === 0 &&
+      !acct.enabled;
+
+    const snapHasHistory =
+      snapTotalTicks > 0 ||
+      snapTradesCount > 0 ||
+      snapOpen.length > 0 ||
+      snapClosed.length > 0 ||
+      snapLogs.length > 0 ||
+      Boolean(snap.enabled);
+
+    const serverUpdatedAt = acct.stateUpdatedAtMs ?? acct.lastTickAtMs ?? acct.createdAtMs;
+    const snapIsStrictlyNewer =
+      snapUpdatedAt > serverUpdatedAt && snapTotalTicks >= acct.totalTicks && snapTradesCount >= acct.tradesCount;
+
+    if ((serverIsBrandNew && snapHasHistory) || snapIsStrictlyNewer) {
+      const strategy: ServerAiStrategy =
+        typeof snap.strategy === 'string' && VALID_AI_STRATEGIES.has(snap.strategy as ServerAiStrategy)
+          ? (snap.strategy as ServerAiStrategy)
+          : acct.strategy;
+      const startingBalanceEur = Math.max(1, Math.min(10_000_000, roundMoney2(Number(snap.startingBalanceEur) || 100)));
+      const cashBalanceEur = Math.max(0, Math.min(10_000_000, roundMoney2(Number(snap.cashBalanceEur) ?? startingBalanceEur)));
+      const realizedPnlEur = Math.max(-10_000_000, Math.min(10_000_000, roundMoney2(Number(snap.realizedPnlEur) || 0)));
+
+      acct.enabled = Boolean(snap.enabled);
+      acct.strategy = strategy;
+      acct.startingBalanceEur = startingBalanceEur;
+      acct.cashBalanceEur = cashBalanceEur;
+      acct.realizedPnlEur = realizedPnlEur;
+      acct.tradesCount = Math.min(1_000_000, snapTradesCount);
+      acct.winsCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.winsCount) || 0)));
+      acct.lossesCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.lossesCount) || 0)));
+      acct.startedAtMs = Number.isFinite(Number(snap.startedAtMs)) ? Number(snap.startedAtMs) : acct.startedAtMs;
+      acct.stoppedAtMs = Number.isFinite(Number(snap.stoppedAtMs)) ? Number(snap.stoppedAtMs) : acct.stoppedAtMs;
+      acct.lastTickAtMs = Number.isFinite(Number(snap.lastTickAtMs)) ? Number(snap.lastTickAtMs) : acct.lastTickAtMs;
+      acct.totalTicks = Math.min(100_000_000, snapTotalTicks);
+      acct.stateUpdatedAtMs = snapUpdatedAt || Date.now();
+      acct.lastStatusMsg =
+        typeof snap.lastStatusMsg === 'string' ? snap.lastStatusMsg.slice(0, 300) : acct.lastStatusMsg;
+      acct.openPositions = snapOpen;
+      acct.closedPositions = snapClosed;
+      acct.logs = snapLogs;
+      persistAiStateToDisk();
+    }
+
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI hydrate error:', err);
+    res.status(500).json({ error: 'Unable to restore saved demo account.' });
+  }
+});
+
 app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
@@ -3499,6 +3656,7 @@ app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req,
     acct.enabled = true;
     acct.startedAtMs = Date.now();
     acct.stoppedAtMs = null;
+    acct.stateUpdatedAtMs = Date.now();
     acct.lastStatusMsg = 'AI Mode ON — trading your demo account every second until you press Stop AI.';
     pushServerAiLog(acct, {
       action: 'INFO',
@@ -3522,6 +3680,7 @@ app.post('/api/ai/stop', createRateLimiter('ai-write', 30, 60_000), async (req, 
     const acct = getOrCreateSingleAccount(ownerId);
     acct.enabled = false;
     acct.stoppedAtMs = Date.now();
+    acct.stateUpdatedAtMs = Date.now();
     acct.lastStatusMsg = 'AI Mode OFF — all balances & trades saved. Press Start AI anytime to resume.';
     pushServerAiLog(acct, {
       action: 'INFO',
@@ -3548,6 +3707,7 @@ app.post('/api/ai/strategy', createRateLimiter('ai-write', 30, 60_000), async (r
     }
     const acct = getOrCreateSingleAccount(ownerId);
     acct.strategy = body.strategy as ServerAiStrategy;
+    acct.stateUpdatedAtMs = Date.now();
     persistAiStateToDisk();
     res.json(serializeAiState(acct));
   } catch (err) {
@@ -3736,6 +3896,7 @@ app.post('/api/ai/reset', createRateLimiter('ai-write', 20, 60_000), async (req,
       acct.cashBalanceEur = Math.max(0, Math.min(10_000_000, roundMoney2(acct.cashBalanceEur + delta)));
       acct.lastStatusMsg = `Starting balance updated to €${cleanBalance.toFixed(2)}.`;
     }
+    acct.stateUpdatedAtMs = Date.now();
     persistAiStateToDisk();
     res.json(serializeAiState(acct));
   } catch (err) {

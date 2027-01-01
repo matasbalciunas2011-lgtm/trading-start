@@ -14,7 +14,9 @@ import {
   deleteAlertRule,
   deleteDemoPosition,
   initializeDemoAccount,
+  loadAiStateFromFirestore,
   openDemoPosition,
+  saveAiStateToFirestore,
   setDemoBalance,
   subscribeAlerts,
   subscribeDemoAccount,
@@ -126,10 +128,13 @@ function BaltTradingApp() {
   const [aiStrategy, setAiStrategy] = useState<AiStrategy>('scalp5');
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
-  const [aiLogs, setAiLogs] = useState<AiLogEntry[]>([]);
-  const [lastAiCheckMs, setLastAiCheckMs] = useState<number | null>(null);
   const aiEnabled = Boolean(serverAiState?.enabled);
+  const activeUserUidRef = useRef<string | null>(null);
+  const hydratedUidRef = useRef<string | null>(null);
+  const serverAiStateRef = useRef<ServerAiState | null>(null);
+  const lastAiSaveSigRef = useRef<string>('');
+  const lastAiSaveAtRef = useRef<number>(0);
+  const aiSaveInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     setFirebaseIdTokenGetter(async () => {
@@ -160,6 +165,13 @@ function BaltTradingApp() {
   useEffect(() => {
     if (!authReady) return;
     setSyncError(null);
+    activeUserUidRef.current = user?.uid ?? null;
+    hydratedUidRef.current = null;
+    lastAiSaveSigRef.current = '';
+    lastAiSaveAtRef.current = 0;
+    serverAiStateRef.current = null;
+    setServerAiState(null);
+    setAiError(null);
     if (!user) {
       setDemoAccount(null);
       setPositions([]);
@@ -225,10 +237,17 @@ function BaltTradingApp() {
     return map;
   }, [quotes]);
 
+  const serverOpenSymbolsKey = useMemo(() => {
+    const syms = (serverAiState?.openPositions ?? []).map((p) => p.symbol);
+    return Array.from(new Set(syms)).sort().join(',');
+  }, [serverAiState?.openPositions]);
+
   const prioritySymbols = useMemo(() => {
     const set = new Set<string>();
     set.add(selectedSymbol);
-    for (const p of positions) if (p.status === 'open') set.add(p.symbol);
+    if (serverOpenSymbolsKey) {
+      for (const sym of serverOpenSymbolsKey.split(',')) if (sym) set.add(sym);
+    }
     for (const a of alerts) if (a.active && !a.triggered) set.add(a.symbol);
     for (const w of watchlist) set.add(w);
     // Add top active symbols in stable order so SSE stays lightweight and never reconnects needlessly
@@ -239,7 +258,7 @@ function BaltTradingApp() {
       }
     }
     return Array.from(set).slice(0, 16).sort();
-  }, [selectedSymbol, positions, alerts, watchlist, quotes]);
+  }, [selectedSymbol, serverOpenSymbolsKey, alerts, watchlist, quotes]);
 
   useEffect(() => {
     prioritySymbolsRef.current = prioritySymbols;
@@ -407,13 +426,24 @@ function BaltTradingApp() {
     return () => window.clearTimeout(id);
   }, [activeToast]);
 
+  const flushAiStateToCloud = useCallback(async () => {
+    const uid = activeUserUidRef.current;
+    const st = serverAiStateRef.current;
+    if (!uid || !st || !emailVerifiedState) return;
+    await saveAiStateToFirestore(uid, st).catch(() => {
+      // non-fatal on rapid exit
+    });
+  }, [emailVerifiedState]);
+
   const handleSignOut = async () => {
-    // Do NOT stop the server AI on logout — it runs until the user manually clicks Stop AI!
+    // Save latest AI trades & state to Firestore first, and DO NOT stop server AI on logout!
+    await flushAiStateToCloud();
     await signOutUser();
   };
 
   const handleLockApp = () => {
-    // Do NOT stop the server AI on lock — revoke only the session token immediately.
+    // Save latest AI trades & state to Firestore first, and DO NOT stop server AI on lock!
+    void flushAiStateToCloud();
     const token = getPinToken();
     setPinToken(null);
     setPinUnlocked(false);
@@ -524,9 +554,13 @@ function BaltTradingApp() {
     const refreshed = await reloadCurrentUser();
     if (refreshed) {
       setEmailVerifiedState(Boolean(refreshed.emailVerified));
-      if (refreshed.emailVerified && demoInitAttemptedRef.current !== refreshed.uid) {
-        demoInitAttemptedRef.current = refreshed.uid;
-        await initializeDemoAccount(refreshed.uid, 100).catch(() => {});
+      if (refreshed.emailVerified) {
+        await refreshed.getIdToken(true).catch(() => {});
+        if (demoInitAttemptedRef.current !== refreshed.uid) {
+          demoInitAttemptedRef.current = refreshed.uid;
+          await initializeDemoAccount(refreshed.uid, 100).catch(() => {});
+        }
+        setAiError(null);
       }
     }
   };
@@ -557,51 +591,128 @@ function BaltTradingApp() {
     });
   };
 
-  const openPositions = useMemo(() => positions.filter((p) => p.status === 'open'), [positions]);
   const accountReturnPct = useMemo(() => {
-    const start = demoAccount?.startingBalanceEur ?? 100;
-    const cash = demoAccount?.cashBalanceEur ?? start;
+    const start = serverAiState?.startingBalanceEur ?? 100;
+    const cash = serverAiState?.cashBalanceEur ?? start;
     let openVal = 0;
-    for (const p of openPositions) {
+    for (const p of serverAiState?.openPositions ?? []) {
       const live = quotesMap.get(p.symbol)?.priceEur ?? p.entryPriceEur;
       openVal += p.shares * live;
     }
     return start > 0 ? ((cash + openVal - start) / start) * 100 : 0;
-  }, [demoAccount, openPositions, quotesMap]);
-  const aiStrategyCfg = AI_STRATEGY_CONFIG[aiStrategy];
+  }, [serverAiState, quotesMap]);
   const topAiPicks = useMemo(
     () => rankTopAiPicks(quotes, aiStrategy, 20, 6, accountReturnPct),
     [quotes, aiStrategy, accountReturnPct]
   );
 
-  const applyServerAiState = useCallback((data: ServerAiState) => {
-    setServerAiState(data);
-    setAiStrategy(data.strategy);
-  }, []);
+  const persistAiStateIfNeeded = useCallback(
+    (uid: string, data: ServerAiState, force = false) => {
+      if (!emailVerifiedState) return;
+      if (activeUserUidRef.current !== uid) return;
+      const sig = JSON.stringify([
+        data.enabled,
+        data.strategy,
+        data.startingBalanceEur,
+        data.cashBalanceEur,
+        data.tradesCount,
+        data.winsCount,
+        data.lossesCount,
+        data.openPositions.map((p) => `${p.id}:${p.shares}:${p.stopLossEur}`).join(','),
+        data.closedPositions.length,
+        data.logs[0]?.id ?? '',
+      ]);
+      const now = Date.now();
+      const changed = sig !== lastAiSaveSigRef.current;
+      const heartbeatDue = now - lastAiSaveAtRef.current >= 15_000 && data.totalTicks > 0;
+      if (!force && !changed && !heartbeatDue) return;
+      if (aiSaveInFlightRef.current && !force) return;
+      aiSaveInFlightRef.current = true;
+      lastAiSaveSigRef.current = sig;
+      lastAiSaveAtRef.current = now;
+      void saveAiStateToFirestore(uid, data)
+        .catch(() => {
+          // allow retry on next tick
+          lastAiSaveSigRef.current = '';
+        })
+        .finally(() => {
+          aiSaveInFlightRef.current = false;
+        });
+    },
+    [emailVerifiedState]
+  );
+
+  const applyServerAiState = useCallback(
+    (data: ServerAiState, saveImmediately = false) => {
+      serverAiStateRef.current = data;
+      setServerAiState(data);
+      setAiStrategy(data.strategy);
+      const uid = activeUserUidRef.current;
+      if (uid) {
+        persistAiStateIfNeeded(uid, data, saveImmediately);
+      }
+    },
+    [persistAiStateIfNeeded]
+  );
 
   const syncServerAiState = useCallback(async () => {
-    if (!pinUnlocked || !authReady) return;
+    if (!pinUnlocked || !authReady || !user) return;
+    const expectedUid = user.uid;
     try {
+      // First load after login: pull saved AI trades & state from Firestore and hydrate server if needed
+      if (hydratedUidRef.current !== expectedUid) {
+        hydratedUidRef.current = expectedUid;
+        const cloudSnap = await loadAiStateFromFirestore(expectedUid);
+        if (activeUserUidRef.current !== expectedUid) return;
+        if (cloudSnap) {
+          const hydrateResp = await apiFetch('/api/ai/hydrate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ snapshot: cloudSnap }),
+          });
+          if (activeUserUidRef.current !== expectedUid) return;
+          if (hydrateResp.ok) {
+            const hydrated = (await hydrateResp.json()) as ServerAiState;
+            setAiError(null);
+            applyServerAiState(hydrated);
+            return;
+          }
+        }
+      }
+
       const resp = await apiFetch('/api/ai/state');
-      if (!resp.ok) return;
-      applyServerAiState((await resp.json()) as ServerAiState);
+      if (activeUserUidRef.current !== expectedUid) return;
+      if (!resp.ok) {
+        const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+        setAiError(errData.error || `Unable to load your demo account (HTTP ${resp.status}).`);
+        return;
+      }
+      const next = (await resp.json()) as ServerAiState;
+      if (activeUserUidRef.current !== expectedUid) return;
+      setAiError(null);
+      applyServerAiState(next);
     } catch {
       // silent retry on next poll
     }
-  }, [pinUnlocked, authReady, applyServerAiState]);
+  }, [pinUnlocked, authReady, user, applyServerAiState]);
 
-  // Keep UI synced with the single persistent Demo Account every 1s (closing tab NEVER stops AI Mode!)
+  // Keep UI synced with the signed-in user's personal Demo Account every 1s (closing tab/logout NEVER stops AI Mode!)
   useEffect(() => {
-    if (!pinUnlocked || !authReady) return;
+    if (!pinUnlocked || !authReady || !user) return;
     void syncServerAiState();
     const id = window.setInterval(() => {
       void syncServerAiState();
     }, 1_000);
     return () => window.clearInterval(id);
-  }, [pinUnlocked, authReady, user?.uid, syncServerAiState]);
+  }, [pinUnlocked, authReady, user, syncServerAiState]);
 
   const postServerAiAction = useCallback(
     async (endpoint: string, payload?: Record<string, unknown>) => {
+      const u = requireSignedIn();
+      if (!u) {
+        throw new Error('Please sign in to use your personal demo account.');
+      }
+      const expectedUid = u.uid;
       setAiError(null);
       setAiBusy(true);
       try {
@@ -614,7 +725,9 @@ function BaltTradingApp() {
         if (!resp.ok) {
           throw new Error(data.error || `Request failed (HTTP ${resp.status}).`);
         }
-        applyServerAiState(data as ServerAiState);
+        if (activeUserUidRef.current === expectedUid) {
+          applyServerAiState(data as ServerAiState, true);
+        }
       } catch (err) {
         setAiError(err instanceof Error ? err.message : 'Action failed.');
         throw err;
@@ -622,7 +735,7 @@ function BaltTradingApp() {
         setAiBusy(false);
       }
     },
-    [applyServerAiState]
+    [requireSignedIn, applyServerAiState]
   );
 
   const handleStartServerAi = useCallback(() => {
@@ -686,16 +799,6 @@ function BaltTradingApp() {
     [postServerAiAction]
   );
 
-  const handleToggleAi = useCallback(() => {
-    if (aiEnabled) {
-      handleStopServerAi();
-    } else {
-      handleStartServerAi();
-    }
-  }, [aiEnabled, handleStopServerAi, handleStartServerAi]);
-
-  const handleRunAiPickNow = handleServerAiBuyNow;
-
   if (!pinUnlocked) {
     return <PinGate onUnlocked={() => setPinUnlocked(true)} />;
   }
@@ -710,7 +813,7 @@ function BaltTradingApp() {
         onSignIn={() => openAuth('signin')}
         onSignOut={handleSignOut}
         onLockApp={handleLockApp}
-        openPositionsCount={openPositions.length}
+        openPositionsCount={serverAiState?.openPositions.length ?? 0}
         unreadAlertsCount={unreadAlertsCount}
         aiActive={aiEnabled}
       />
@@ -773,6 +876,7 @@ function BaltTradingApp() {
                 quotesMap={quotesMap}
                 quotesCount={quotes.length}
                 isSignedIn={Boolean(user)}
+                userEmail={user?.email ?? null}
                 onStartAi={handleStartServerAi}
                 onStopAi={handleStopServerAi}
                 onChangeStrategy={handleChangeServerAiStrategy}

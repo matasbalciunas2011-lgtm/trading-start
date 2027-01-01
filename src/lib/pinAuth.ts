@@ -30,13 +30,21 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
     headers.set('Authorization', `Bearer ${inMemoryPinToken}`);
   }
   if (input.startsWith('/api/ai') && firebaseIdTokenGetter) {
+    let fbToken: string | null = null;
     try {
-      const fbToken = await firebaseIdTokenGetter();
-      if (fbToken) {
-        headers.set('X-Firebase-Id-Token', fbToken);
-      }
+      fbToken = await firebaseIdTokenGetter();
     } catch {
-      // ignore transient token lookup error
+      // retry once below
+    }
+    if (!fbToken) {
+      try {
+        fbToken = await firebaseIdTokenGetter();
+      } catch {
+        // handled by server 401
+      }
+    }
+    if (fbToken) {
+      headers.set('X-Firebase-Id-Token', fbToken);
     }
   }
   const resp = await fetch(input, { ...init, headers });

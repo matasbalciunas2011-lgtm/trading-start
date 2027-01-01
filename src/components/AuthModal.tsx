@@ -192,7 +192,7 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
               {mode === 'signin' ? 'Sign in to Balt Trading' : 'Create your account'}
             </h2>
             <p className="text-xs text-zinc-400">
-              Your personal demo balance, trades, statistics, and alerts are saved securely on the server.
+              Every person gets their own private demo account — created automatically on first sign-in and always resumed when you log back in.
             </p>
           </div>
           <button

@@ -234,6 +234,117 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AiTradingState": {
+      "title": "AiTradingState",
+      "description": "Persistent cloud backup of a user's personal AI & manual demo trading account, open/closed positions, and activity log.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning authenticated user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether AI auto-trading mode is turned ON."
+        },
+        "strategy": {
+          "type": "string",
+          "description": "Selected AI trading strategy.",
+          "enum": ["scalp5", "conservative", "balanced", "aggressive"]
+        },
+        "startingBalanceEur": {
+          "type": "number",
+          "description": "Starting demo balance in EUR."
+        },
+        "cashBalanceEur": {
+          "type": "number",
+          "description": "Current free cash balance in EUR."
+        },
+        "realizedPnlEur": {
+          "type": "number",
+          "description": "Cumulative realized P&L in EUR."
+        },
+        "tradesCount": {
+          "type": "number",
+          "description": "Total number of closed trades."
+        },
+        "winsCount": {
+          "type": "number",
+          "description": "Total winning closed trades."
+        },
+        "lossesCount": {
+          "type": "number",
+          "description": "Total losing closed trades."
+        },
+        "startedAtMs": {
+          "type": "number",
+          "description": "Epoch ms when AI Mode was started."
+        },
+        "stoppedAtMs": {
+          "type": "number",
+          "description": "Epoch ms when AI Mode was stopped."
+        },
+        "lastTickAtMs": {
+          "type": "number",
+          "description": "Epoch ms of the last server AI check."
+        },
+        "totalTicks": {
+          "type": "number",
+          "description": "Total number of 1-second server checks."
+        },
+        "stateUpdatedAtMs": {
+          "type": "number",
+          "description": "Epoch ms of the last state mutation."
+        },
+        "lastStatusMsg": {
+          "type": "string",
+          "description": "Latest human-readable status message.",
+          "maxLength": 300
+        },
+        "openPositions": {
+          "type": "array",
+          "description": "Open AI and manual demo positions (max 20)."
+        },
+        "closedPositions": {
+          "type": "array",
+          "description": "Recent closed demo positions (max 50)."
+        },
+        "logs": {
+          "type": "array",
+          "description": "Recent activity log entries (max 30)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when backup document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when backup document was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "enabled",
+        "strategy",
+        "startingBalanceEur",
+        "cashBalanceEur",
+        "realizedPnlEur",
+        "tradesCount",
+        "winsCount",
+        "lossesCount",
+        "totalTicks",
+        "stateUpdatedAtMs",
+        "openPositions",
+        "closedPositions",
+        "logs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -252,6 +363,10 @@
     "/users/{userId}/watchlist/{symbol}": {
       "schema": { "$ref": "WatchItem" },
       "description": "Private pinned sub-€20 watchlist tickers owned by the user."
+    },
+    "/users/{userId}/ai_state/{docId}": {
+      "schema": { "$ref": "AiTradingState" },
+      "description": "Private cloud-persisted snapshot of the user's personal AI & manual demo trading account."
     }
   }
 }

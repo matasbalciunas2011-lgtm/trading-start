@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Bot, Play, Plus, RotateCcw, Server, Square, X } from 'lucide-react';
 import { formatEur, formatSignedEur, roundPrice } from '../lib/indicators';
-import { AI_STRATEGY_CONFIG, getAiRiskState, type AiStrategy } from '../lib/autoTrader';
+import { type AiStrategy } from '../lib/autoTrader';
 import type { ServerAiPosition, ServerAiState, StockQuote } from '../types';
 
 interface ServerAiPanelProps {
@@ -11,6 +11,7 @@ interface ServerAiPanelProps {
   quotesMap: Map<string, StockQuote>;
   quotesCount: number;
   isSignedIn: boolean;
+  userEmail?: string | null;
   onStartAi: () => void;
   onStopAi: () => void;
   onChangeStrategy: (strategy: AiStrategy) => void;
@@ -37,6 +38,7 @@ export function ServerAiPanel({
   quotesMap,
   quotesCount,
   isSignedIn,
+  userEmail,
   onStartAi,
   onStopAi,
   onChangeStrategy,
@@ -61,9 +63,9 @@ export function ServerAiPanel({
   const [newT2, setNewT2] = useState('');
   const [newNotes, setNewNotes] = useState('');
   const [buyErr, setBuyErr] = useState<string | null>(null);
+  const [tradeFilter, setTradeFilter] = useState<'all' | 'open' | 'closed'>('all');
 
   const strategy: AiStrategy = aiState?.strategy ?? 'scalp5';
-  const cfg = AI_STRATEGY_CONFIG[strategy];
   const enabled = Boolean(aiState?.enabled);
   const openPositions = aiState?.openPositions ?? [];
   const closedPositions = aiState?.closedPositions ?? [];
@@ -104,11 +106,11 @@ export function ServerAiPanel({
     };
   }, [aiState, openPositions, quotesMap]);
 
-  const riskState = getAiRiskState(strategy, metrics.totalReturnPct);
-  const combinedRows: ServerAiPosition[] = useMemo(
-    () => [...openPositions, ...closedPositions].slice(0, 15),
-    [openPositions, closedPositions]
-  );
+  const combinedRows: ServerAiPosition[] = useMemo(() => {
+    if (tradeFilter === 'open') return openPositions.slice(0, 20);
+    if (tradeFilter === 'closed') return closedPositions.slice(0, 50);
+    return [...openPositions, ...closedPositions].slice(0, 60);
+  }, [openPositions, closedPositions, tradeFilter]);
 
   const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -186,13 +188,13 @@ export function ServerAiPanel({
               </span>
               <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300">
                 <Server className="h-2.5 w-2.5" />
-                {isSignedIn && aiState?.scope === 'user' ? 'Your Private Account · Auto-Saved' : 'PIN Desk · Auto-Saved'}
+                {isSignedIn && userEmail ? `${userEmail} · Auto-Saved` : 'Personal Account · Auto-Saved'}
               </span>
             </div>
             <p className="text-xs text-zinc-400">
               {enabled
-                ? 'AI trades this one demo account every second, auto-saves everything, and stays ON even if you log out or close this tab.'
-                : 'One demo account per user. Turn AI ON to auto-trade this account every second, or trade manually — logging back in always resumes this exact account.'}
+                ? 'AI trades your personal demo account every second, auto-saves everything, and stays ON even if you log out or close this tab.'
+                : 'Your private demo account (separate for every user). Turn AI ON to auto-trade every second, or trade manually — logging back in always resumes this exact account.'}
             </p>
             {aiState && !aiState.serverContinuousLoop && (
               <p className="text-[11px] text-amber-300">
@@ -210,10 +212,10 @@ export function ServerAiPanel({
             aria-label="AI strategy"
             className="rounded-md border border-zinc-700 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-400 focus:outline-none"
           >
-            <option value="scalp5">5% Goal (Capital Shield)</option>
-            <option value="balanced">Balanced</option>
-            <option value="aggressive">Fast Movers (4 max · bigger)</option>
-            <option value="conservative">Steady</option>
+            <option value="scalp5">5% Goal (up to 10 trades)</option>
+            <option value="balanced">Balanced (up to 10 trades)</option>
+            <option value="aggressive">Fast Movers (up to 10 trades)</option>
+            <option value="conservative">Steady (up to 10 trades)</option>
           </select>
 
           <button
@@ -453,7 +455,7 @@ export function ServerAiPanel({
       )}
 
       {/* Single Unified Demo Account Summary Metrics */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
         <div className="rounded-md border border-zinc-800 bg-[#09090B] p-3">
           <div className="text-zinc-400">Total Value</div>
           <div className="mt-1 font-mono text-xl font-bold tabular-nums text-white">
@@ -499,24 +501,7 @@ export function ServerAiPanel({
             {formatSignedEur(metrics.openPnl)}
           </div>
           <div className="font-mono text-[11px] text-zinc-400">
-            {metrics.winRate !== null ? `${metrics.winRate}% win` : 'No closes'} ({metrics.wins}W/{metrics.losses}L)
-          </div>
-        </div>
-        <div className="rounded-md border border-zinc-800 bg-[#09090B] p-3">
-          <div className="text-zinc-400">Protection &amp; Sizing</div>
-          <div
-            className={`mt-1 text-xs font-semibold ${
-              riskState.mode === 'profit_lock'
-                ? 'text-emerald-400'
-                : riskState.mode === 'drawdown_brake'
-                ? 'text-amber-400'
-                : 'text-white'
-            }`}
-          >
-            {riskState.label}
-          </div>
-          <div className="font-mono text-[11px] text-zinc-400 mt-0.5">
-            {openPositions.length}/{cfg.maxOpenPositions} open · ~{Math.round(cfg.allocationPct * 100)}%/trade · {quotesCount} live
+            {metrics.winRate !== null ? `${metrics.winRate}% win` : 'No closes'} ({metrics.wins}W/{metrics.losses}L) · {quotesCount} live
           </div>
         </div>
       </div>
@@ -541,17 +526,56 @@ export function ServerAiPanel({
 
       {/* Unified Trades Table */}
       <div className="space-y-2">
-        <div className="text-[11px] font-medium text-zinc-400">
-          Trades ({openPositions.length} open · {closedPositions.length} closed)
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] font-medium text-zinc-400">
+            Trades ({openPositions.length}/10 open · {closedPositions.length} closed)
+          </div>
+          <div className="inline-flex rounded-md border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setTradeFilter('all')}
+              className={`rounded px-2.5 py-0.5 font-medium transition-colors ${
+                tradeFilter === 'all' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              All ({openPositions.length + closedPositions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTradeFilter('open')}
+              className={`rounded px-2.5 py-0.5 font-medium transition-colors ${
+                tradeFilter === 'open' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Open ({openPositions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTradeFilter('closed')}
+              className={`rounded px-2.5 py-0.5 font-medium transition-colors ${
+                tradeFilter === 'closed' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Closed ({closedPositions.length})
+            </button>
+          </div>
         </div>
         {combinedRows.length === 0 ? (
           <div className="rounded-md border border-zinc-800/80 bg-[#09090B] px-3 py-2.5 text-xs text-zinc-500">
-            No trades yet. Press <span className="text-zinc-200 font-medium">Start AI</span> to auto-trade this demo account, or click{' '}
-            <span className="text-zinc-200 font-medium">Demo Buy</span> / <span className="text-zinc-200 font-medium">Buy Top Pick</span>.
+            {tradeFilter === 'closed'
+              ? 'No closed trades yet. When the AI or you sell a stock, it will appear here with the exact € and % result.'
+              : tradeFilter === 'open'
+              ? 'No open trades right now.'
+              : (
+                <>
+                  No trades yet. Press <span className="text-zinc-200 font-medium">Start AI</span> to auto-trade this demo account, or click{' '}
+                  <span className="text-zinc-200 font-medium">Demo Buy</span> / <span className="text-zinc-200 font-medium">Buy Top Pick</span>.
+                </>
+              )}
           </div>
         ) : (
           <div className="overflow-x-auto rounded-md border border-zinc-800 bg-[#09090B]">
-            <table className="w-full min-w-[700px] border-collapse text-left text-[11px] font-mono">
+            <table className="w-full min-w-[740px] border-collapse text-left text-[11px] font-mono">
               <thead>
                 <tr className="border-b border-zinc-800 text-zinc-400 font-sans">
                   <th className="py-2 pl-3 pr-2">Status</th>
@@ -560,7 +584,8 @@ export function ServerAiPanel({
                   <th className="py-2 px-2 text-right">Bought At</th>
                   <th className="py-2 px-2 text-right">Now / Sold</th>
                   <th className="py-2 px-2 text-right">Size</th>
-                  <th className="py-2 px-2 text-right">P&amp;L</th>
+                  <th className="py-2 px-2 text-right">P&amp;L (€)</th>
+                  <th className="py-2 px-2 text-right">Return %</th>
                   <th className="py-2 px-2">Plan</th>
                   <th className="py-2 pl-2 pr-3 text-right">Action</th>
                 </tr>
@@ -576,9 +601,15 @@ export function ServerAiPanel({
                   const pnl =
                     pos.status === 'open'
                       ? pos.shares * (livePrice - pos.entryPriceEur)
-                      : pos.realizedPnlEur ?? 0;
+                      : pos.realizedPnlEur ?? pos.shares * (livePrice - pos.entryPriceEur);
                   const pnlPct =
-                    pos.entryPriceEur > 0 ? ((livePrice - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+                    cost > 0
+                      ? (pnl / cost) * 100
+                      : pos.entryPriceEur > 0
+                      ? ((livePrice - pos.entryPriceEur) / pos.entryPriceEur) * 100
+                      : 0;
+                  const toneClass =
+                    pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-red-400' : 'text-zinc-300';
                   return (
                     <tr key={pos.id} className="hover:bg-zinc-900/70">
                       <td className="py-2 pl-3 pr-2">
@@ -586,10 +617,10 @@ export function ServerAiPanel({
                           className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
                             pos.status === 'open'
                               ? 'bg-emerald-500/20 text-emerald-400'
-                              : 'bg-zinc-800 text-zinc-400'
+                              : 'bg-zinc-800 text-zinc-300'
                           }`}
                         >
-                          {pos.status === 'open' ? 'HOLDING' : 'SOLD'}
+                          {pos.status === 'open' ? 'HOLDING' : 'CLOSED'}
                         </span>
                       </td>
                       <td className="py-2 px-2">
@@ -613,13 +644,12 @@ export function ServerAiPanel({
                       <td className="py-2 px-2 text-right text-zinc-300">{formatEur(pos.entryPriceEur)}</td>
                       <td className="py-2 px-2 text-right text-white font-semibold">{formatEur(livePrice)}</td>
                       <td className="py-2 px-2 text-right text-zinc-300">{formatEur(cost)}</td>
-                      <td
-                        className={`py-2 px-2 text-right font-semibold ${
-                          pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-red-400' : 'text-zinc-300'
-                        }`}
-                      >
-                        {formatSignedEur(pnl)} ({pnlPct >= 0 ? '+' : ''}
-                        {pnlPct.toFixed(1)}%)
+                      <td className={`py-2 px-2 text-right font-semibold ${toneClass}`}>
+                        {formatSignedEur(pnl)}
+                      </td>
+                      <td className={`py-2 px-2 text-right font-semibold tabular-nums ${toneClass}`}>
+                        {pnlPct >= 0 ? '+' : ''}
+                        {pnlPct.toFixed(2)}%
                       </td>
                       <td className="py-2 px-2 font-sans text-zinc-400 whitespace-nowrap">
                         {isManual ? 'Manual' : pos.holdHorizon === 'HOLD_1H' ? 'Hold 1h+' : '1–2m Scalp'}

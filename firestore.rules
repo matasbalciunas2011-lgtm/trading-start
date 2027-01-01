@@ -115,6 +115,46 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAiState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'enabled', 'strategy', 'startingBalanceEur', 'cashBalanceEur',
+          'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
+          'totalTicks', 'stateUpdatedAtMs', 'openPositions', 'closedPositions',
+          'logs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'enabled', 'strategy', 'startingBalanceEur', 'cashBalanceEur',
+          'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
+          'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
+          'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions', 'closedPositions',
+          'logs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.enabled is bool
+        && data.strategy in ['scalp5', 'conservative', 'balanced', 'aggressive']
+        && data.startingBalanceEur is number && data.startingBalanceEur >= 1 && data.startingBalanceEur <= 10000000
+        && data.cashBalanceEur is number && data.cashBalanceEur >= 0 && data.cashBalanceEur <= 10000000
+        && data.realizedPnlEur is number && data.realizedPnlEur >= -10000000 && data.realizedPnlEur <= 10000000
+        && data.tradesCount is number && data.tradesCount >= 0 && data.tradesCount <= 1000000
+        && data.winsCount is number && data.winsCount >= 0 && data.winsCount <= 1000000
+        && data.lossesCount is number && data.lossesCount >= 0 && data.lossesCount <= 1000000
+        && (!('startedAtMs' in data) || (data.startedAtMs is number && data.startedAtMs >= 0))
+        && (!('stoppedAtMs' in data) || (data.stoppedAtMs is number && data.stoppedAtMs >= 0))
+        && (!('lastTickAtMs' in data) || (data.lastTickAtMs is number && data.lastTickAtMs >= 0))
+        && data.totalTicks is number && data.totalTicks >= 0 && data.totalTicks <= 100000000
+        && data.stateUpdatedAtMs is number && data.stateUpdatedAtMs >= 0
+        && (!('lastStatusMsg' in data) || (data.lastStatusMsg is string && data.lastStatusMsg.size() <= 300))
+        && data.openPositions is list && data.openPositions.size() <= 20
+        && (data.openPositions.size() == 0 || data.openPositions[0] is map)
+        && data.closedPositions is list && data.closedPositions.size() <= 50
+        && (data.closedPositions.size() == 0 || data.closedPositions[0] is map)
+        && data.logs is list && data.logs.size() <= 30
+        && (data.logs.size() == 0 || data.logs[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId}/account/{docId} {
       allow get: if isOwner(userId) && docId == 'profile';
       allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
@@ -138,16 +178,41 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Execute or close/refund a demo trade
           incoming().diff(existing()).affectedKeys().hasOnly([
             'cashBalanceEur', 'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount', 'updatedAt'
           ])
           ||
-          // Action: Set custom starting balance / reset demo account
           incoming().diff(existing()).affectedKeys().hasOnly([
             'startingBalanceEur', 'cashBalanceEur', 'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount', 'updatedAt'
           ])
         );
+    }
+
+    match /users/{userId}/ai_state/{docId} {
+      allow get: if isOwner(userId) && docId == 'main';
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && docId == 'main'
+        && isValidAiState(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && docId == 'main'
+        && isValidAiState(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'enabled', 'strategy', 'startingBalanceEur', 'cashBalanceEur',
+          'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
+          'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
+          'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions',
+          'closedPositions', 'logs', 'updatedAt'
+        ]);
     }
 
     match /users/{userId}/positions/{positionId} {
@@ -175,13 +240,11 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Edit risk/target levels on an open position
           (incoming().status == 'open'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'shares', 'stopLossEur', 'target1Eur', 'target2Eur', 'notes', 'updatedAt'
             ]))
           ||
-          // Action: Close an open position (terminal transition)
           (incoming().status == 'closed'
             && ('exitPriceEur' in incoming())
             && ('realizedPnlEur' in incoming())

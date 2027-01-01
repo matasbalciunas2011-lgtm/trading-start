@@ -239,7 +239,7 @@ export interface ServerAiLogEntry {
 }
 
 export interface ServerAiState {
-  scope: 'shared_pin' | 'user';
+  scope: 'user';
   enabled: boolean;
   strategy: 'scalp5' | 'conservative' | 'balanced' | 'aggressive';
   startingBalanceEur: number;
@@ -252,6 +252,7 @@ export interface ServerAiState {
   stoppedAtMs: number | null;
   lastTickAtMs: number | null;
   totalTicks: number;
+  stateUpdatedAtMs?: number;
   lastStatusMsg: string | null;
   openPositions: ServerAiPosition[];
   closedPositions: ServerAiPosition[];

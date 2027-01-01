@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Bot, Lock, Search } from 'lucide-react';
 import { formatEur, formatSignedEur } from '../lib/indicators';
-import { AI_STRATEGY_CONFIG, getAiRiskState, type AiPick, type AiStrategy } from '../lib/autoTrader';
+import { AI_STRATEGY_CONFIG, type AiPick, type AiStrategy } from '../lib/autoTrader';
 import { MiniLiveChart } from './MiniLiveChart';
 import type { PositionRecord, ServerAiState, StockQuote } from '../types';
 
@@ -104,22 +104,21 @@ export function PortfolioView({
 
   const calcBuyAmount = (allocationPct: number) => {
     const desired = Math.round(Math.max(stats.start, stats.equity) * allocationPct * 100) / 100;
-    const minAmt = stats.cash >= 15 ? 15 : stats.cash;
+    const minAmt = stats.cash >= 5 ? 5 : stats.cash;
     return Math.min(stats.cash, Math.max(minAmt, desired));
   };
 
   if (!isSignedIn) {
     return (
-      <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-6 sm:px-6">
-        {serverAiNode}
+      <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-12 sm:px-6">
         <div className="mx-auto max-w-[760px] rounded-xl border border-zinc-800 bg-[#111113] p-8 text-center space-y-5">
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900">
             <Lock className="h-5 w-5 text-white" />
           </div>
           <div className="space-y-2">
-            <h2 className="text-xl font-bold text-white">Your Personal Account</h2>
+            <h1 className="text-xl font-bold text-white">Sign in for your personal Demo Account</h1>
             <p className="text-sm text-zinc-400 max-w-md mx-auto">
-              Sign in with Google for your own private auto-saved demo account and personal alerts. When you log back in, it always resumes your exact same account.
+              Every person gets their own private, auto-saved demo account — never shared with anyone else. When AI Mode is ON, it keeps trading on the server even after you log out or close this tab, and logging back in always resumes your exact same account.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3">
@@ -128,22 +127,20 @@ export function PortfolioView({
               onClick={() => onOpenAuth('signin')}
               className="rounded-md bg-white px-5 py-2.5 text-sm font-semibold text-black hover:bg-zinc-200 transition-colors"
             >
-              Sign in
+              Sign in with Google
             </button>
             <button
               type="button"
               onClick={() => onOpenAuth('signup')}
               className="rounded-md border border-zinc-700 bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white hover:border-zinc-500 transition-colors"
             >
-              Create account
+              More options
             </button>
           </div>
         </div>
       </div>
     );
   }
-
-  const riskState = getAiRiskState(aiStrategy, stats.totalReturnPct);
 
   return (
     <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-6 sm:px-6">
@@ -216,7 +213,7 @@ export function PortfolioView({
               }
             >
               Current: {stats.totalReturnPct >= 0 ? '+' : ''}
-              {stats.totalReturnPct.toFixed(2)}% ({formatSignedEur(stats.totalReturnEur)}) · {riskState.label}
+              {stats.totalReturnPct.toFixed(2)}% ({formatSignedEur(stats.totalReturnEur)})
             </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
