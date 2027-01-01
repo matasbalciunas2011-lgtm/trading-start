@@ -1,5 +1,7 @@
 import express from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 
 interface UniverseEntry {
   symbol: string;
@@ -1645,7 +1647,7 @@ async function fetchYahooQuote(
   fx: { eurPerUsd: number; eurPerGbp: number }
 ): Promise<StockQuoteServer | null> {
   const cached = quoteCache.get(symbol);
-  if (cached && Date.now() - cached.fetchedAt < 1500) {
+  if (cached && Date.now() - cached.fetchedAt < 900) {
     return cached.quote;
   }
   const existing = inFlightQuotes.get(symbol);
@@ -1833,18 +1835,99 @@ app.use((req, res, next) => {
 });
 
 // Security headers (iframe-safe — do NOT set X-Frame-Options)
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Download-Options', 'noopen');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  if (req.secure || forwardedProto === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.path.startsWith('/api/auth') || req.path.startsWith('/api/ai')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
   next();
 });
 
-// ---- Server-side Fixed App PIN Auth (async scrypt + timingSafeEqual + HMAC session token) ----
+// Enforce same-origin on state-changing browser API calls (prevents CSRF)
+app.use('/api', (req, res, next) => {
+  if (
+    req.path === '/ai/cron' ||
+    req.method === 'GET' ||
+    req.method === 'HEAD' ||
+    req.method === 'OPTIONS'
+  ) {
+    next();
+    return;
+  }
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!originHeader) {
+    next();
+    return;
+  }
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const expectedHosts = new Set<string>();
+    const rawHost = String(req.headers.host || '').split(',')[0].trim().toLowerCase();
+    const rawFwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    if (rawHost) expectedHosts.add(rawHost);
+    if (rawFwdHost) expectedHosts.add(rawFwdHost);
+    if (expectedHosts.size > 0 && !expectedHosts.has(originHost)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+  } catch {
+    res.status(403).json({ error: 'Invalid request origin.' });
+    return;
+  }
+  next();
+});
+
+// ---- General API Sliding-Window Rate Limiter (memory-bounded) ----
+const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function pruneRateMap(map: Map<string, { count: number; resetAt: number }>, now: number, maxSize = 2000) {
+  if (map.size < maxSize) return;
+  for (const [key, val] of map.entries()) {
+    if (val.resetAt <= now) map.delete(key);
+  }
+}
+
+function createRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    pruneRateMap(apiRateBuckets, now);
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 80);
+    const key = `${bucketName}:${ip}`;
+    const entry = apiRateBuckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      apiRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (entry.count >= maxRequests) {
+      const waitSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(waitSec));
+      res.status(429).json({ error: `Rate limit reached. Try again in ${waitSec}s.` });
+      return;
+    }
+    entry.count += 1;
+    next();
+  };
+}
+
+// ---- Server-side Fixed App PIN Auth (async scrypt + timingSafeEqual + revocable HMAC session token) ----
 const PIN_REGEX = /^\d{4,8}$/;
 const PIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const PIN_RATE_WINDOW_MS = 60_000;
 const PIN_MAX_FAILS = 5;
+const PIN_GLOBAL_WINDOW_MS = 5 * 60_000;
+const PIN_GLOBAL_MAX_FAILS = 30;
 
 // Pre-computed salted scrypt verifier for the fixed app access PIN (no plaintext stored).
 // Setting process.env.APP_PIN in Secrets automatically overrides this default verifier.
@@ -1859,7 +1942,22 @@ const SESSION_SECRET =
     .createHmac('sha256', DEFAULT_PIN_HASH)
     .update(`${process.env.APP_PIN || ''}:${process.env.VERCEL_PROJECT_ID || 'bellwatch-session-v1'}`)
     .digest('hex');
+
+const FIREBASE_PROJECT_ID = 'smurfy-sign-g3zd3';
+const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+const FIREBASE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+
 const pinRateMap = new Map<string, { fails: number; resetAt: number }>();
+const globalPinRate = { fails: 0, resetAt: Date.now() + PIN_GLOBAL_WINDOW_MS };
+const revokedTokenNonces = new Map<string, number>();
+
+function pruneRevokedTokens(now: number) {
+  if (revokedTokenNonces.size < 200) return;
+  for (const [nonce, exp] of revokedTokenNonces.entries()) {
+    if (exp <= now) revokedTokenNonces.delete(nonce);
+  }
+}
 
 function hashPinAsync(pin: string, salt: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -1888,34 +1986,63 @@ async function verifyPinValue(candidate: string): Promise<boolean> {
 
 function issuePinToken(): string {
   const payload = Buffer.from(
-    JSON.stringify({ exp: Date.now() + PIN_SESSION_TTL_MS, nonce: crypto.randomBytes(8).toString('hex') })
+    JSON.stringify({ exp: Date.now() + PIN_SESSION_TTL_MS, nonce: crypto.randomBytes(12).toString('hex') })
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyPinToken(token: string): boolean {
-  if (!token || !token.includes('.')) return false;
+function parseVerifiedPinToken(token: string): { exp: number; nonce: string } | null {
+  if (!token || !token.includes('.')) return null;
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  if (!payload || !sig) return false;
+  if (!payload || !sig) return null;
   const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
+    return null;
   }
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: number };
-    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      exp?: number;
+      nonce?: string;
+    };
+    const now = Date.now();
+    if (typeof parsed.exp !== 'number' || parsed.exp <= now) return null;
+    const nonce = typeof parsed.nonce === 'string' ? parsed.nonce : '';
+    if (!nonce) return null;
+    const revokedExp = revokedTokenNonces.get(nonce);
+    if (revokedExp && revokedExp > now) return null;
+    return { exp: parsed.exp, nonce };
   } catch {
-    return false;
+    return null;
   }
+}
+
+function verifyPinToken(token: string): boolean {
+  return parseVerifiedPinToken(token) !== null;
+}
+
+function extractPinToken(req: express.Request): string {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  if (typeof req.query.pinToken === 'string') {
+    return req.query.pinToken.trim();
+  }
+  return '';
 }
 
 function getRateState(ip: string) {
   const now = Date.now();
+  if (pinRateMap.size > 2000) {
+    for (const [k, v] of pinRateMap.entries()) {
+      if (v.resetAt <= now) pinRateMap.delete(k);
+    }
+  }
   const entry = pinRateMap.get(ip);
   if (!entry || entry.resetAt <= now) {
     const fresh = { fails: 0, resetAt: now + PIN_RATE_WINDOW_MS };
@@ -1926,18 +2053,115 @@ function getRateState(ip: string) {
 }
 
 function requirePinAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  let token = '';
-  if (authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else if (typeof req.query.pinToken === 'string') {
-    token = req.query.pinToken.trim();
-  }
+  const token = extractPinToken(req);
   if (!verifyPinToken(token)) {
     res.status(401).json({ error: 'App is locked. Enter your PIN to continue.' });
     return;
   }
   next();
+}
+
+// ---- Cryptographic Firebase ID Token Verifier (RS256 via Google JWKs, zero IAM needed) ----
+interface JwkKey {
+  kid?: string;
+  kty?: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+}
+
+let cachedJwks: { keys: JwkKey[]; expiresAt: number } | null = null;
+
+async function fetchFirebaseJwks(forceRefresh = false): Promise<JwkKey[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedJwks && cachedJwks.expiresAt > now) {
+    return cachedJwks.keys;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const resp = await fetch(FIREBASE_JWKS_URL, { signal: ctrl.signal });
+    if (!resp.ok) throw new Error('Unable to fetch Google token keys');
+    const cc = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const maxAgeMs = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) * 1000 : 3_600_000;
+    const data = (await resp.json()) as { keys?: JwkKey[] };
+    const keys = Array.isArray(data.keys) ? data.keys : [];
+    cachedJwks = { keys, expiresAt: now + maxAgeMs };
+    return keys;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; emailVerified: boolean } | null> {
+  if (!idToken || idToken.length > 4096) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
+
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email_verified?: boolean;
+  };
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.iss !== FIREBASE_ISSUER || payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (typeof payload.sub !== 'string' || !/^[a-zA-Z0-9_\-]{1,128}$/.test(payload.sub)) return null;
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+
+  let keys = await fetchFirebaseJwks(false);
+  let jwk = keys.find((k) => k.kid === header.kid && k.kty === 'RSA');
+  if (!jwk) {
+    keys = await fetchFirebaseJwks(true);
+    jwk = keys.find((k) => k.kid === header.kid && k.kty === 'RSA');
+  }
+  if (!jwk || !jwk.n || !jwk.e) return null;
+
+  try {
+    const publicKey = crypto.createPublicKey({
+      key: { kty: 'RSA', n: jwk.n, e: jwk.e },
+      format: 'jwk',
+    });
+    const verified = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${headerB64}.${payloadB64}`),
+      publicKey,
+      Buffer.from(sigB64, 'base64url')
+    );
+    if (!verified) return null;
+    return {
+      uid: payload.sub,
+      emailVerified: payload.email_verified === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeSecretMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 app.get('/api/health', (_req, res) => {
@@ -1950,10 +2174,22 @@ app.get('/api/auth/pin-status', (_req, res) => {
 
 app.post('/api/auth/pin-verify', async (req, res) => {
   try {
-    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    if (globalPinRate.resetAt <= now) {
+      globalPinRate.fails = 0;
+      globalPinRate.resetAt = now + PIN_GLOBAL_WINDOW_MS;
+    }
+    if (globalPinRate.fails >= PIN_GLOBAL_MAX_FAILS) {
+      const waitSec = Math.max(1, Math.ceil((globalPinRate.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(waitSec));
+      res.status(429).json({ error: `PIN temporarily locked for safety. Wait ${waitSec}s.` });
+      return;
+    }
+
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 80);
     const rate = getRateState(ip);
     if (rate.fails >= PIN_MAX_FAILS) {
-      const waitSec = Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000));
+      const waitSec = Math.max(1, Math.ceil((rate.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(waitSec));
       res.status(429).json({ error: `Too many tries. Wait ${waitSec}s and try again.` });
       return;
@@ -1966,6 +2202,7 @@ app.post('/api/auth/pin-verify', async (req, res) => {
     const valid = PIN_REGEX.test(rawPin) ? await verifyPinValue(rawPin) : false;
     if (!valid) {
       rate.fails += 1;
+      globalPinRate.fails += 1;
       const remaining = Math.max(0, PIN_MAX_FAILS - rate.fails);
       res.status(401).json({
         error: remaining > 0 ? `Wrong PIN. ${remaining} tries left.` : 'Too many tries. Wait 60s.',
@@ -1982,13 +2219,19 @@ app.post('/api/auth/pin-verify', async (req, res) => {
   }
 });
 
-app.post('/api/auth/pin-logout', (_req, res) => {
+app.post('/api/auth/pin-logout', (req, res) => {
+  const token = extractPinToken(req);
+  const verified = parseVerifiedPinToken(token);
+  if (verified) {
+    pruneRevokedTokens(Date.now());
+    revokedTokenNonces.set(verified.nonce, verified.exp);
+  }
   res.json({ ok: true });
 });
 
-// Protect all market & scanner endpoints behind the verified PIN token
-app.use('/api/market', requirePinAuth);
-app.use('/api/scanner', requirePinAuth);
+// Protect all market & scanner endpoints behind the verified PIN token + rate limits
+app.use('/api/market', requirePinAuth, createRateLimiter('market', 180, 60_000));
+app.use('/api/scanner', requirePinAuth, createRateLimiter('scanner', 25, 60_000));
 
 app.get('/api/market/quotes', async (req, res) => {
   try {
@@ -2423,6 +2666,1084 @@ app.post('/api/scanner/ingest', async (req, res) => {
   }
 });
 
+// ---- Persistent 24/7 Server-Side AI Trading Engine ----
+type ServerAiStrategy = 'scalp5' | 'conservative' | 'balanced' | 'aggressive';
+type ServerAiHoldHorizon = 'SCALP' | 'HOLD_1H';
+
+interface ServerAiPosition {
+  id: string;
+  symbol: string;
+  name: string;
+  status: 'open' | 'closed';
+  shares: number;
+  entryPriceEur: number;
+  stopLossEur: number;
+  target1Eur: number;
+  target2Eur: number;
+  peakPriceEur: number;
+  exitPriceEur?: number;
+  realizedPnlEur?: number;
+  holdHorizon: ServerAiHoldHorizon;
+  holdLabel: string;
+  notes: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  closedAtMs?: number;
+}
+
+interface ServerAiLogEntry {
+  id: string;
+  timeMs: number;
+  action: 'BUY' | 'SELL' | 'INFO';
+  symbol: string;
+  priceEur: number;
+  amountEur?: number;
+  pnlEur?: number;
+  reason: string;
+}
+
+interface ServerAiAccountState {
+  accountKey: string;
+  ownerId: string;
+  label: string;
+  createdAtMs: number;
+  enabled: boolean;
+  strategy: ServerAiStrategy;
+  startingBalanceEur: number;
+  cashBalanceEur: number;
+  realizedPnlEur: number;
+  tradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  startedAtMs: number | null;
+  stoppedAtMs: number | null;
+  lastBuyAtMs: number;
+  lastTickAtMs: number | null;
+  totalTicks: number;
+  lastStatusMsg: string | null;
+  openPositions: ServerAiPosition[];
+  closedPositions: ServerAiPosition[];
+  logs: ServerAiLogEntry[];
+}
+
+const SERVER_AI_STRATEGY_CONFIG: Record<
+  ServerAiStrategy,
+  {
+    label: string;
+    minScoreToBuy: number;
+    maxOpenPositions: number;
+    allocationPct: number;
+    allowExtremeRisk: boolean;
+    stopLossPct: number;
+    takeProfitPct: number;
+    breakevenArmPct: number;
+    breakevenFloorPct: number;
+    trailingArmPct: number;
+    trailingDropPct: number;
+    buyCooldownMs: number;
+    dailyTargetPct: number;
+    drawdownBrakePct: number;
+  }
+> = {
+  scalp5: {
+    label: '5% Goal (Capital Shield)',
+    minScoreToBuy: 50,
+    maxOpenPositions: 3,
+    allocationPct: 0.32,
+    allowExtremeRisk: false,
+    stopLossPct: 1.2,
+    takeProfitPct: 3.0,
+    breakevenArmPct: 0.55,
+    breakevenFloorPct: 0.15,
+    trailingArmPct: 1.0,
+    trailingDropPct: 0.35,
+    buyCooldownMs: 3_000,
+    dailyTargetPct: 5,
+    drawdownBrakePct: -1.0,
+  },
+  conservative: {
+    label: 'Steady',
+    minScoreToBuy: 56,
+    maxOpenPositions: 3,
+    allocationPct: 0.3,
+    allowExtremeRisk: false,
+    stopLossPct: 1.5,
+    takeProfitPct: 4.0,
+    breakevenArmPct: 0.65,
+    breakevenFloorPct: 0.18,
+    trailingArmPct: 1.4,
+    trailingDropPct: 0.45,
+    buyCooldownMs: 4_000,
+    dailyTargetPct: 5,
+    drawdownBrakePct: -0.8,
+  },
+  balanced: {
+    label: 'Balanced',
+    minScoreToBuy: 52,
+    maxOpenPositions: 3,
+    allocationPct: 0.32,
+    allowExtremeRisk: true,
+    stopLossPct: 2.0,
+    takeProfitPct: 5.5,
+    breakevenArmPct: 0.8,
+    breakevenFloorPct: 0.2,
+    trailingArmPct: 1.8,
+    trailingDropPct: 0.6,
+    buyCooldownMs: 3_000,
+    dailyTargetPct: 5,
+    drawdownBrakePct: -1.2,
+  },
+  aggressive: {
+    label: 'Fast Movers',
+    minScoreToBuy: 46,
+    maxOpenPositions: 4,
+    allocationPct: 0.24,
+    allowExtremeRisk: true,
+    stopLossPct: 2.8,
+    takeProfitPct: 8.5,
+    breakevenArmPct: 1.0,
+    breakevenFloorPct: 0.25,
+    trailingArmPct: 2.2,
+    trailingDropPct: 0.75,
+    buyCooldownMs: 2_500,
+    dailyTargetPct: 5,
+    drawdownBrakePct: -1.8,
+  },
+};
+
+const VALID_AI_STRATEGIES = new Set<ServerAiStrategy>([
+  'scalp5',
+  'conservative',
+  'balanced',
+  'aggressive',
+]);
+
+const AI_STATE_FILE = process.env.VERCEL
+  ? '/tmp/balt-ai-state.json'
+  : path.resolve(process.cwd(), 'data', 'balt-ai-state.json');
+
+const aiAccounts = new Map<string, ServerAiAccountState>();
+let aiStateLoaded = false;
+let aiLoopRunning = false;
+let aiLoopIntervalId: ReturnType<typeof setInterval> | null = null;
+
+function roundMoney2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+const AI_OWNER_KEY_RE = /^(pin_desk|u_[a-zA-Z0-9_\-]{1,128})$/;
+
+function createFreshAiAccount(
+  accountKey: string,
+  startingBalanceEur = 100
+): ServerAiAccountState {
+  const cleanBalance = Math.max(1, Math.min(10_000_000, roundMoney2(startingBalanceEur)));
+  return {
+    accountKey,
+    ownerId: accountKey,
+    label: 'Demo Account',
+    createdAtMs: Date.now(),
+    enabled: false,
+    strategy: 'scalp5',
+    startingBalanceEur: cleanBalance,
+    cashBalanceEur: cleanBalance,
+    realizedPnlEur: 0,
+    tradesCount: 0,
+    winsCount: 0,
+    lossesCount: 0,
+    startedAtMs: null,
+    stoppedAtMs: null,
+    lastBuyAtMs: 0,
+    lastTickAtMs: null,
+    totalTicks: 0,
+    lastStatusMsg: null,
+    openPositions: [],
+    closedPositions: [],
+    logs: [],
+  };
+}
+
+function loadAiStateFromDisk() {
+  if (aiStateLoaded) return;
+  aiStateLoaded = true;
+  try {
+    if (!fs.existsSync(AI_STATE_FILE)) return;
+    const raw = fs.readFileSync(AI_STATE_FILE, 'utf8');
+    if (!raw || raw.length > 5_000_000) return;
+    const parsed = JSON.parse(raw) as { accounts?: Record<string, ServerAiAccountState> };
+    if (!parsed || typeof parsed !== 'object' || !parsed.accounts) return;
+    for (const [k, acct] of Object.entries(parsed.accounts)) {
+      // Strictly one canonical account per owner (ignore any old multi-account test keys)
+      if (!AI_OWNER_KEY_RE.test(k)) continue;
+      if (!acct || typeof acct !== 'object') continue;
+      const strategy: ServerAiStrategy = VALID_AI_STRATEGIES.has(acct.strategy) ? acct.strategy : 'scalp5';
+      aiAccounts.set(k, {
+        ...createFreshAiAccount(k, Number(acct.startingBalanceEur) || 100),
+        ...acct,
+        accountKey: k,
+        ownerId: k,
+        label: 'Demo Account',
+        createdAtMs: Number(acct.createdAtMs) || Date.now(),
+        enabled: Boolean(acct.enabled),
+        strategy,
+        openPositions: Array.isArray(acct.openPositions) ? acct.openPositions.slice(0, 20) : [],
+        closedPositions: Array.isArray(acct.closedPositions) ? acct.closedPositions.slice(0, 100) : [],
+        logs: Array.isArray(acct.logs) ? acct.logs.slice(0, 50) : [],
+      });
+    }
+  } catch (err) {
+    console.error('Failed to load AI state:', err);
+  }
+}
+
+function persistAiStateToDisk() {
+  try {
+    const dir = path.dirname(AI_STATE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const obj: Record<string, ServerAiAccountState> = {};
+    for (const [k, v] of aiAccounts.entries()) {
+      obj[k] = v;
+    }
+    const tmpPath = `${AI_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ updatedAtMs: Date.now(), accounts: obj }), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, AI_STATE_FILE);
+  } catch (err) {
+    console.error('Failed to persist AI state:', err);
+  }
+}
+
+function getOrCreateSingleAccount(ownerId: string): ServerAiAccountState {
+  loadAiStateFromDisk();
+  let acct = aiAccounts.get(ownerId);
+  if (!acct) {
+    acct = createFreshAiAccount(ownerId, 100);
+    aiAccounts.set(ownerId, acct);
+    persistAiStateToDisk();
+  }
+  return acct;
+}
+
+function pushServerAiLog(
+  acct: ServerAiAccountState,
+  entry: Omit<ServerAiLogEntry, 'id' | 'timeMs'>
+) {
+  acct.logs = [
+    {
+      id: `sal_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      timeMs: Date.now(),
+      ...entry,
+    },
+    ...acct.logs,
+  ].slice(0, 50);
+}
+
+function getServerAiRiskState(strategy: ServerAiStrategy, accountReturnPct: number) {
+  const cfg = SERVER_AI_STRATEGY_CONFIG[strategy];
+  if (accountReturnPct >= cfg.dailyTargetPct) {
+    return { sizeMultiplier: 0.75, extraMinScore: 10, tightStopScale: 0.7 };
+  }
+  if (accountReturnPct <= cfg.drawdownBrakePct) {
+    return { sizeMultiplier: 0.7, extraMinScore: 12, tightStopScale: 0.75 };
+  }
+  return { sizeMultiplier: 1, extraMinScore: 0, tightStopScale: 1 };
+}
+
+function evaluateServerHoldHorizon(quote: StockQuoteServer): {
+  horizon: ServerAiHoldHorizon;
+  label: string;
+} {
+  if (quote.driverLabel === 'Dilution Risk' || quote.newsSentiment === 'Bearish') {
+    return { horizon: 'SCALP', label: 'Quick exit / Scalp' };
+  }
+  const move1h = quote.timeframeStats?.['1h']?.avgPct ?? quote.avg2hMovePct ?? 0;
+  const move2h = quote.timeframeStats?.['2h']?.avgPct ?? quote.avg2hMovePct ?? 0;
+  const bullishNews = quote.newsSentiment === 'Bullish' && quote.newsScore >= 16;
+  const strongRoom =
+    (quote.upside5dPct !== null && quote.upside5dPct >= 4) || quote.plan.reward1Pct >= 4.5;
+  const healthyTrend = quote.changePct >= 0.2 && quote.changePct <= 8.5 && quote.relVolume >= 1.15;
+  const enoughSwing = move1h >= 1.2 || move2h >= 2.2;
+
+  if (
+    (bullishNews && strongRoom && quote.changePct >= -0.5) ||
+    (healthyTrend && strongRoom && enoughSwing)
+  ) {
+    return { horizon: 'HOLD_1H', label: 'Hold 1h+ (upside setup)' };
+  }
+  return { horizon: 'SCALP', label: '1–2m Scalp' };
+}
+
+interface ServerAiScoredPick {
+  quote: StockQuoteServer;
+  score: number;
+  side: 'BUY' | 'HOLD' | 'AVOID';
+  holdHorizon: ServerAiHoldHorizon;
+  holdLabel: string;
+  reasons: string[];
+  allocationPct: number;
+  stopLossEur: number;
+  target1Eur: number;
+  target2Eur: number;
+}
+
+function scoreQuoteForServerAi(
+  quote: StockQuoteServer,
+  strategy: ServerAiStrategy,
+  accountReturnPct: number
+): ServerAiScoredPick {
+  const cfg = SERVER_AI_STRATEGY_CONFIG[strategy];
+  const risk = getServerAiRiskState(strategy, accountReturnPct);
+  const reasons: string[] = [];
+  let score = 20;
+
+  if (quote.newsSentiment === 'Bullish') {
+    score += Math.min(28, Math.max(12, Math.round(quote.newsScore * 0.55)));
+    reasons.push(quote.driverLabel ? `Bullish ${quote.driverLabel}` : `Bullish news (+${quote.newsScore})`);
+  } else if (quote.newsSentiment === 'Bearish') {
+    score -= Math.min(40, Math.max(18, Math.abs(quote.newsScore) * 0.7));
+    reasons.push(quote.driverLabel ? `Bearish ${quote.driverLabel}` : `Bearish news (${quote.newsScore})`);
+  }
+
+  if (quote.driverLabel === 'Dilution Risk') {
+    score -= 55;
+    reasons.push('Offering/dilution risk');
+  }
+
+  const move15m = quote.timeframeStats?.['15m']?.avgPct ?? 0;
+  const move2h = quote.timeframeStats?.['2h']?.avgPct ?? quote.avg2hMovePct ?? 0;
+  const move1d = quote.timeframeStats?.['1d']?.avgPct ?? quote.avg2dMovePct ?? 0;
+
+  if (strategy === 'scalp5' || strategy === 'aggressive') {
+    if (move15m >= 0.6) {
+      score += Math.min(18, Math.round(move15m * 7));
+      reasons.push(`±${move15m.toFixed(1)}% 15m swing`);
+    } else if (move2h >= 2.0) {
+      score += Math.min(18, Math.round(move2h * 3));
+      reasons.push(`±${move2h.toFixed(1)}% 2h swing`);
+    } else if (move1d >= 5) {
+      score += Math.min(14, Math.round(move1d * 1.2));
+      reasons.push(`±${move1d.toFixed(1)}% 1d swing`);
+    }
+  } else if (move2h >= 1.5 && move2h <= 10) {
+    score += Math.min(16, Math.round(move2h * 2));
+    reasons.push(`±${move2h.toFixed(1)}% 2h swing`);
+  }
+
+  if (quote.changePct >= 0.25 && quote.changePct <= 5.5) {
+    score += 20;
+    reasons.push(`Building +${quote.changePct.toFixed(1)}%`);
+  } else if (quote.changePct >= -2.5 && quote.changePct < 0.25 && quote.plan.nearDip) {
+    score += 18;
+    reasons.push('Near dip support');
+  } else if (quote.changePct > 10) {
+    score -= 28;
+    reasons.push(`Extended +${quote.changePct.toFixed(1)}%`);
+  } else if (quote.changePct < -6) {
+    score -= 26;
+    reasons.push(`Weak drop ${quote.changePct.toFixed(1)}%`);
+  }
+
+  if (quote.relVolume >= 1.25) {
+    score += Math.min(18, Math.round((quote.relVolume - 0.9) * 8));
+    reasons.push(`${quote.relVolume.toFixed(1)}x volume`);
+  } else if (quote.relVolume > 0 && quote.relVolume < 0.55) {
+    score -= 10;
+  }
+
+  if (quote.plan.reward1Pct >= 3.5 && quote.plan.riskRewardRatio >= 1.25) {
+    score += Math.min(14, Math.round(quote.plan.reward1Pct * 0.65));
+  }
+
+  if (!cfg.allowExtremeRisk && quote.riskRating === 'Extreme') {
+    score -= 40;
+    reasons.push('Too volatile for shield');
+  } else if ((strategy === 'conservative' || strategy === 'scalp5') && quote.riskRating === 'Moderate') {
+    score += 10;
+  }
+
+  const finalScore = Math.max(0, Math.min(100, Math.round(score)));
+  const effectiveStopPct = Math.max(0.5, cfg.stopLossPct * risk.tightStopScale);
+  const entry = Math.max(0.0001, quote.priceEur);
+  const stopLossEur = roundPrice(entry * (1 - effectiveStopPct / 100));
+  const target1Eur = roundPrice(entry * (1 + cfg.takeProfitPct / 100));
+  const target2Eur = roundPrice(entry * (1 + (cfg.takeProfitPct * 1.6) / 100));
+  const requiredScore = cfg.minScoreToBuy + risk.extraMinScore;
+  const horizonInfo = evaluateServerHoldHorizon(quote);
+
+  const side: ServerAiScoredPick['side'] =
+    quote.driverLabel === 'Dilution Risk' || quote.newsSentiment === 'Bearish' || quote.changePct < -6
+      ? 'AVOID'
+      : finalScore >= requiredScore && (cfg.allowExtremeRisk || quote.riskRating !== 'Extreme')
+      ? 'BUY'
+      : 'HOLD';
+
+  if (reasons.length === 0) {
+    reasons.push(`${quote.riskRating} risk · €${quote.priceEur.toFixed(2)}`);
+  }
+
+  return {
+    quote,
+    score: finalScore,
+    side,
+    holdHorizon: horizonInfo.horizon,
+    holdLabel: horizonInfo.label,
+    reasons: [horizonInfo.label, ...reasons].slice(0, 3),
+    allocationPct: Math.max(0.18, Math.round(cfg.allocationPct * risk.sizeMultiplier * 100) / 100),
+    stopLossEur,
+    target1Eur,
+    target2Eur,
+  };
+}
+
+function computeServerAiReturnPct(
+  acct: ServerAiAccountState,
+  quotesMap: Map<string, StockQuoteServer>
+): number {
+  let openVal = 0;
+  for (const pos of acct.openPositions) {
+    const live = quotesMap.get(pos.symbol)?.priceEur ?? pos.entryPriceEur;
+    openVal += pos.shares * live;
+  }
+  return acct.startingBalanceEur > 0
+    ? ((acct.cashBalanceEur + openVal - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
+    : 0;
+}
+
+function executeServerAiClose(
+  acct: ServerAiAccountState,
+  pos: ServerAiPosition,
+  exitPriceEur: number,
+  reason: string
+) {
+  const now = Date.now();
+  const cleanExit = Math.max(0.0001, exitPriceEur);
+  const proceeds = roundMoney2(pos.shares * cleanExit);
+  const cost = roundMoney2(pos.shares * pos.entryPriceEur);
+  const pnlEur = roundMoney2(proceeds - cost);
+
+  acct.openPositions = acct.openPositions.filter((p) => p.id !== pos.id);
+  const closed: ServerAiPosition = {
+    ...pos,
+    status: 'closed',
+    exitPriceEur: cleanExit,
+    realizedPnlEur: pnlEur,
+    updatedAtMs: now,
+    closedAtMs: now,
+    notes: `${pos.notes} · Exit: ${reason}`.slice(0, 300),
+  };
+  acct.closedPositions = [closed, ...acct.closedPositions].slice(0, 100);
+  acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur + proceeds));
+  acct.realizedPnlEur = roundMoney2(acct.realizedPnlEur + pnlEur);
+  acct.tradesCount += 1;
+  if (pnlEur > 0) acct.winsCount += 1;
+  else if (pnlEur < 0) acct.lossesCount += 1;
+  acct.lastStatusMsg = `Sold ${pos.symbol} at €${cleanExit.toFixed(cleanExit < 1 ? 4 : 2)} (${pnlEur >= 0 ? '+' : ''}€${pnlEur.toFixed(2)})`;
+  pushServerAiLog(acct, {
+    action: 'SELL',
+    symbol: pos.symbol,
+    priceEur: cleanExit,
+    pnlEur,
+    reason,
+  });
+}
+
+function executeServerAiBuy(
+  acct: ServerAiAccountState,
+  pick: ServerAiScoredPick,
+  isManual: boolean
+): boolean {
+  const cfg = SERVER_AI_STRATEGY_CONFIG[acct.strategy];
+  if (acct.openPositions.some((p) => p.symbol === pick.quote.symbol)) return false;
+  if (!isManual && acct.openPositions.length >= cfg.maxOpenPositions) return false;
+  if (acct.cashBalanceEur < 2) return false;
+
+  // Size each trade off TOTAL account equity (not shrinking leftover cash) so every position is meaningful
+  let openValueEur = 0;
+  for (const p of acct.openPositions) {
+    const liveP = quoteCache.get(p.symbol)?.quote.priceEur ?? p.entryPriceEur;
+    openValueEur += p.shares * liveP;
+  }
+  const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + openValueEur);
+  const desiredEur = roundMoney2(equityEur * pick.allocationPct);
+  const minTradeEur = acct.cashBalanceEur >= 15 ? 15 : acct.cashBalanceEur;
+  const targetEur = Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
+  const entryPriceEur = pick.quote.priceEur;
+  const shares = Math.round((targetEur / entryPriceEur) * 10000) / 10000;
+  const costEur = roundMoney2(shares * entryPriceEur);
+  if (shares <= 0 || costEur > acct.cashBalanceEur + 0.01) return false;
+
+  const now = Date.now();
+  const reasonSummary = pick.reasons.join(' · ');
+  const pos: ServerAiPosition = {
+    id: `ai_${now}_${crypto.randomBytes(4).toString('hex')}`,
+    symbol: pick.quote.symbol,
+    name: pick.quote.name.slice(0, 80),
+    status: 'open',
+    shares,
+    entryPriceEur,
+    stopLossEur: pick.stopLossEur,
+    target1Eur: pick.target1Eur,
+    target2Eur: pick.target2Eur,
+    peakPriceEur: entryPriceEur,
+    holdHorizon: pick.holdHorizon,
+    holdLabel: pick.holdLabel,
+    notes: `AI: ${cfg.label} (${pick.score}/100) · ${reasonSummary}`.slice(0, 290),
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+  acct.openPositions = [pos, ...acct.openPositions];
+  acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
+  acct.lastBuyAtMs = now;
+  acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${pick.quote.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
+  pushServerAiLog(acct, {
+    action: 'BUY',
+    symbol: pick.quote.symbol,
+    priceEur: entryPriceEur,
+    amountEur: costEur,
+    reason: `${pick.score}/100 · ${reasonSummary}`,
+  });
+  return true;
+}
+
+async function collectLiveMarketQuotesMap(extraSymbols: string[]): Promise<Map<string, StockQuoteServer>> {
+  const [fx, discovered] = await Promise.all([getFxRates(), discoverLiveMarketStocks()]);
+  const map = new Map<string, StockQuoteServer>();
+  for (const item of discovered.items) {
+    const q = buildQuoteFromScreenerItem(item, fx);
+    if (q.priceEur > 0 && q.priceEur <= 20) {
+      map.set(q.symbol, q);
+    }
+  }
+  // Always refresh live Yahoo prices for currently held AI positions so exits fire accurately
+  const uniqueHeld = Array.from(new Set(extraSymbols.map(sanitizeSymbol).filter(Boolean))).slice(0, 24);
+  if (uniqueHeld.length > 0) {
+    const fresh = await mapWithConcurrency(uniqueHeld, 6, (sym) => fetchYahooQuote(sym, fx));
+    for (const q of fresh) {
+      if (q && q.priceEur > 0) {
+        map.set(q.symbol, q);
+      }
+    }
+  }
+  return map;
+}
+
+function tickSingleAiAccount(
+  acct: ServerAiAccountState,
+  quotesMap: Map<string, StockQuoteServer>
+): boolean {
+  if (!acct.enabled) return false;
+  const now = Date.now();
+  acct.lastTickAtMs = now;
+  acct.totalTicks += 1;
+
+  const cfg = SERVER_AI_STRATEGY_CONFIG[acct.strategy];
+  const accountReturnPct = computeServerAiReturnPct(acct, quotesMap);
+  const risk = getServerAiRiskState(acct.strategy, accountReturnPct);
+  const tightDropPct = Math.max(0.2, cfg.trailingDropPct * risk.tightStopScale);
+  let mutated = false;
+
+  // 1) Evaluate exits on all open positions
+  for (const pos of [...acct.openPositions]) {
+    const q = quotesMap.get(pos.symbol);
+    if (!q || q.priceEur <= 0) continue;
+    const live = q.priceEur;
+    const peak = Math.max(pos.peakPriceEur || pos.entryPriceEur, live, pos.entryPriceEur);
+    if (peak !== pos.peakPriceEur) {
+      pos.peakPriceEur = peak;
+      mutated = true;
+    }
+
+    const hz = evaluateServerHoldHorizon(q);
+    if (pos.holdHorizon !== hz.horizon || pos.holdLabel !== hz.label) {
+      pos.holdHorizon = hz.horizon;
+      pos.holdLabel = hz.label;
+      mutated = true;
+    }
+    const isHourlyHold = hz.horizon === 'HOLD_1H';
+    const holdMs = Math.max(0, now - pos.createdAtMs);
+    const pnlPct = pos.entryPriceEur > 0 ? ((live - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const peakGainPct = pos.entryPriceEur > 0 ? ((peak - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const pullbackFromPeakPct = peak > 0 ? ((peak - live) / peak) * 100 : 0;
+
+    if (pos.target1Eur > 0 && live >= pos.target1Eur) {
+      executeServerAiClose(acct, pos, live, `Take-profit hit (+${pnlPct.toFixed(2)}%)`);
+      mutated = true;
+      continue;
+    }
+    if (q.driverLabel === 'Dilution Risk') {
+      executeServerAiClose(acct, pos, live, `News dilution exit (${pnlPct.toFixed(1)}%)`);
+      mutated = true;
+      continue;
+    }
+    if (q.newsSentiment === 'Bearish' && q.newsScore <= -15) {
+      executeServerAiClose(acct, pos, live, `Bearish news exit (${q.newsScore})`);
+      mutated = true;
+      continue;
+    }
+    if (pos.stopLossEur > 0 && live <= pos.stopLossEur) {
+      executeServerAiClose(acct, pos, live, `Stop-loss cut (${pnlPct.toFixed(2)}%)`);
+      mutated = true;
+      continue;
+    }
+    if (!isHourlyHold) {
+      if (holdMs >= 60_000 && pnlPct >= 0.35 && pullbackFromPeakPct >= 0.15) {
+        executeServerAiClose(acct, pos, live, `Fast scalp profit (${Math.floor(holdMs / 1000)}s · +${pnlPct.toFixed(2)}%)`);
+        mutated = true;
+        continue;
+      }
+      if (holdMs >= 120_000 && pnlPct >= 0.2) {
+        executeServerAiClose(acct, pos, live, `2m scalp bank (+${pnlPct.toFixed(2)}%)`);
+        mutated = true;
+        continue;
+      }
+      if (holdMs >= 180_000 && pnlPct <= -0.1 && pnlPct > -0.6 && q.newsSentiment !== 'Bullish') {
+        executeServerAiClose(acct, pos, live, `Stalled scalp exit (${pnlPct.toFixed(2)}%)`);
+        mutated = true;
+        continue;
+      }
+    }
+
+    const beArm = isHourlyHold ? Math.max(cfg.breakevenArmPct, 0.9) : cfg.breakevenArmPct;
+    let ratchetFloorPct: number | null = null;
+    if (peakGainPct >= 4.0) ratchetFloorPct = isHourlyHold ? 2.8 : 3.1;
+    else if (peakGainPct >= 3.0) ratchetFloorPct = isHourlyHold ? 1.9 : 2.2;
+    else if (peakGainPct >= 2.0) ratchetFloorPct = isHourlyHold ? 1.1 : 1.35;
+    else if (peakGainPct >= 1.2) ratchetFloorPct = isHourlyHold ? 0.5 : 0.65;
+    else if (peakGainPct >= beArm) ratchetFloorPct = cfg.breakevenFloorPct;
+
+    if (ratchetFloorPct !== null && pnlPct <= ratchetFloorPct) {
+      executeServerAiClose(
+        acct,
+        pos,
+        live,
+        ratchetFloorPct <= cfg.breakevenFloorPct
+          ? `Breakeven shield exit (+${pnlPct.toFixed(2)}%)`
+          : `Profit ratchet lock (+${pnlPct.toFixed(2)}%)`
+      );
+      mutated = true;
+      continue;
+    }
+
+    const trailArm = isHourlyHold ? Math.max(cfg.trailingArmPct, 1.6) : cfg.trailingArmPct;
+    const trailDrop = isHourlyHold ? Math.max(tightDropPct, 0.6) : tightDropPct;
+    if (peakGainPct >= trailArm && pullbackFromPeakPct >= trailDrop && pnlPct > 0.15) {
+      executeServerAiClose(
+        acct,
+        pos,
+        live,
+        `${isHourlyHold ? '1h+ hold' : 'Scalp'} trailing lock (+${pnlPct.toFixed(2)}%)`
+      );
+      mutated = true;
+    }
+  }
+
+  // 2) Keep buying top qualifying stocks up to strategy maxOpenPositions (never stops until Stop AI!)
+  if (
+    now - acct.lastBuyAtMs >= cfg.buyCooldownMs &&
+    acct.openPositions.length < cfg.maxOpenPositions &&
+    acct.cashBalanceEur >= 2
+  ) {
+    const held = new Set(acct.openPositions.map((p) => p.symbol));
+    const updatedReturn = computeServerAiReturnPct(acct, quotesMap);
+    const ranked = Array.from(quotesMap.values())
+      .filter((q) => q.priceEur > 0.05 && q.priceEur <= 20 && !held.has(q.symbol))
+      .map((q) => scoreQuoteForServerAi(q, acct.strategy, updatedReturn))
+      .sort((a, b) => b.score - a.score);
+    const topBuy = ranked.find((p) => p.side === 'BUY');
+    if (topBuy && executeServerAiBuy(acct, topBuy, false)) {
+      mutated = true;
+    }
+  }
+
+  return mutated;
+}
+
+async function runAllActiveServerAiTicks(targetAccountKey?: string): Promise<number> {
+  if (aiLoopRunning) return 0;
+  loadAiStateFromDisk();
+  const activeAccounts = Array.from(aiAccounts.values()).filter(
+    (a) => a.enabled && (!targetAccountKey || a.accountKey === targetAccountKey)
+  );
+  if (activeAccounts.length === 0) return 0;
+
+  aiLoopRunning = true;
+  try {
+    const heldSymbols: string[] = [];
+    for (const a of activeAccounts) {
+      for (const p of a.openPositions) heldSymbols.push(p.symbol);
+    }
+    const quotesMap = await collectLiveMarketQuotesMap(heldSymbols);
+    if (quotesMap.size === 0) return 0;
+
+    let anyMutated = false;
+    for (const acct of activeAccounts) {
+      if (tickSingleAiAccount(acct, quotesMap)) {
+        anyMutated = true;
+      }
+    }
+    // Persist every trade/peak update immediately, and heartbeat every 10 ticks (~10s)
+    if (anyMutated || activeAccounts.some((a) => a.totalTicks % 10 === 0)) {
+      persistAiStateToDisk();
+    }
+    return activeAccounts.length;
+  } catch (err) {
+    console.error('Server AI tick error:', err);
+    return 0;
+  } finally {
+    aiLoopRunning = false;
+  }
+}
+
+function serializeAiState(acct: ServerAiAccountState) {
+  loadAiStateFromDisk();
+  let activeBackgroundCount = 0;
+  for (const a of aiAccounts.values()) {
+    if (a.enabled) activeBackgroundCount += 1;
+  }
+  return {
+    scope: acct.accountKey === 'pin_desk' ? 'shared_pin' : 'user',
+    enabled: acct.enabled,
+    strategy: acct.strategy,
+    startingBalanceEur: acct.startingBalanceEur,
+    cashBalanceEur: acct.cashBalanceEur,
+    realizedPnlEur: acct.realizedPnlEur,
+    tradesCount: acct.tradesCount,
+    winsCount: acct.winsCount,
+    lossesCount: acct.lossesCount,
+    startedAtMs: acct.startedAtMs,
+    stoppedAtMs: acct.stoppedAtMs,
+    lastTickAtMs: acct.lastTickAtMs,
+    totalTicks: acct.totalTicks,
+    lastStatusMsg: acct.lastStatusMsg,
+    openPositions: acct.openPositions,
+    closedPositions: acct.closedPositions,
+    logs: acct.logs,
+    serverContinuousLoop: !process.env.VERCEL,
+    activeBackgroundCount,
+  };
+}
+
+async function resolveAiOwnerId(
+  req: express.Request,
+  res: express.Response
+): Promise<string | null> {
+  const fbToken =
+    typeof req.headers['x-firebase-id-token'] === 'string'
+      ? req.headers['x-firebase-id-token'].trim()
+      : '';
+  if (!fbToken) {
+    return 'pin_desk';
+  }
+  const verified = await verifyFirebaseIdToken(fbToken);
+  if (!verified) {
+    res.status(401).json({ error: 'Invalid or expired sign-in token. Please sign in again.' });
+    return null;
+  }
+  if (!verified.emailVerified) {
+    res.status(403).json({ error: 'Verify your email before using your demo trading account.' });
+    return null;
+  }
+  return `u_${verified.uid}`;
+}
+
+// Secret-gated cron wake endpoint (for Vercel Cron / external schedulers)
+app.all('/api/ai/cron', async (req, res) => {
+  const expectedSecret = (process.env.CRON_SECRET || '').trim();
+  if (!expectedSecret) {
+    res.status(503).json({ error: 'CRON_SECRET is not configured on this deployment.' });
+    return;
+  }
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!timingSafeSecretMatch(provided, expectedSecret)) {
+    res.status(401).json({ error: 'Unauthorized.' });
+    return;
+  }
+  const ticked = await runAllActiveServerAiTicks();
+  res.json({ ok: true, tickedAccounts: ticked, timestamp: Date.now() });
+});
+
+app.use('/api/ai', requirePinAuth);
+
+app.get('/api/ai/state', createRateLimiter('ai-read', 180, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    if (
+      acct.enabled &&
+      (process.env.VERCEL || !acct.lastTickAtMs || Date.now() - acct.lastTickAtMs > 1_000)
+    ) {
+      await runAllActiveServerAiTicks(acct.accountKey);
+    }
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI state error:', err);
+    res.status(500).json({ error: 'Unable to load demo account state.' });
+  }
+});
+
+app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    const body = parseJsonBody(req.body);
+    if (typeof body.strategy === 'string' && VALID_AI_STRATEGIES.has(body.strategy as ServerAiStrategy)) {
+      acct.strategy = body.strategy as ServerAiStrategy;
+    }
+    acct.enabled = true;
+    acct.startedAtMs = Date.now();
+    acct.stoppedAtMs = null;
+    acct.lastStatusMsg = 'AI Mode ON — trading your demo account every second until you press Stop AI.';
+    pushServerAiLog(acct, {
+      action: 'INFO',
+      symbol: 'AI',
+      priceEur: 0,
+      reason: `Turned AI Mode ON (${SERVER_AI_STRATEGY_CONFIG[acct.strategy].label})`,
+    });
+    persistAiStateToDisk();
+    await runAllActiveServerAiTicks(acct.accountKey);
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI start error:', err);
+    res.status(500).json({ error: 'Unable to start AI mode.' });
+  }
+});
+
+app.post('/api/ai/stop', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    acct.enabled = false;
+    acct.stoppedAtMs = Date.now();
+    acct.lastStatusMsg = 'AI Mode OFF — all balances & trades saved. Press Start AI anytime to resume.';
+    pushServerAiLog(acct, {
+      action: 'INFO',
+      symbol: 'AI',
+      priceEur: 0,
+      reason: 'Turned AI Mode OFF by user',
+    });
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI stop error:', err);
+    res.status(500).json({ error: 'Unable to stop AI mode.' });
+  }
+});
+
+app.post('/api/ai/strategy', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const body = parseJsonBody(req.body);
+    if (typeof body.strategy !== 'string' || !VALID_AI_STRATEGIES.has(body.strategy as ServerAiStrategy)) {
+      res.status(400).json({ error: 'Invalid strategy.' });
+      return;
+    }
+    const acct = getOrCreateSingleAccount(ownerId);
+    acct.strategy = body.strategy as ServerAiStrategy;
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI strategy error:', err);
+    res.status(500).json({ error: 'Unable to update AI strategy.' });
+  }
+});
+
+app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    const body = parseJsonBody(req.body);
+    const requestedSymbol = typeof body.symbol === 'string' ? sanitizeSymbol(body.symbol) : '';
+    const isManualOrder = body.manual === true;
+    const quotesMap = await collectLiveMarketQuotesMap(
+      requestedSymbol ? [requestedSymbol, ...acct.openPositions.map((p) => p.symbol)] : acct.openPositions.map((p) => p.symbol)
+    );
+    const accountReturnPct = computeServerAiReturnPct(acct, quotesMap);
+
+    // Optional manual order sizing (for the Demo Buy ticket on the exact same single account)
+    if (isManualOrder && requestedSymbol) {
+      const q = quotesMap.get(requestedSymbol);
+      if (!q || q.priceEur <= 0) {
+        res.status(404).json({ error: `Live quote for ${requestedSymbol} not found.` });
+        return;
+      }
+      const entryPriceEur = q.priceEur;
+      let shares = 0;
+      if (body.shares !== undefined && Number(body.shares) > 0) {
+        shares = Math.round(Number(body.shares) * 10000) / 10000;
+      } else if (body.amountEur !== undefined && Number(body.amountEur) > 0) {
+        shares = Math.round((Number(body.amountEur) / entryPriceEur) * 10000) / 10000;
+      }
+      if (!Number.isFinite(shares) || shares <= 0) {
+        res.status(400).json({ error: 'Order amount must be greater than zero.' });
+        return;
+      }
+      const costEur = roundMoney2(shares * entryPriceEur);
+      if (costEur > acct.cashBalanceEur + 0.01) {
+        res.status(409).json({
+          error: `Not enough cash. Cost is €${costEur.toFixed(2)}, available is €${acct.cashBalanceEur.toFixed(2)}.`,
+        });
+        return;
+      }
+      const rawStop = Number(body.stopLossEur);
+      const rawT1 = Number(body.target1Eur);
+      const rawT2 = Number(body.target2Eur);
+      const stopLossEur = Number.isFinite(rawStop) && rawStop > 0 ? roundPrice(rawStop) : roundPrice(entryPriceEur * 0.94);
+      const target1Eur = Number.isFinite(rawT1) && rawT1 > 0 ? roundPrice(rawT1) : roundPrice(entryPriceEur * 1.1);
+      const target2Eur = Number.isFinite(rawT2) && rawT2 > 0 ? roundPrice(rawT2) : roundPrice(entryPriceEur * 1.2);
+      const rawNote = typeof body.notes === 'string' ? body.notes.replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 200) : '';
+      const now = Date.now();
+      const pos: ServerAiPosition = {
+        id: `man_${now}_${crypto.randomBytes(4).toString('hex')}`,
+        symbol: q.symbol,
+        name: q.name.slice(0, 80),
+        status: 'open',
+        shares,
+        entryPriceEur,
+        stopLossEur,
+        target1Eur,
+        target2Eur,
+        peakPriceEur: entryPriceEur,
+        holdHorizon: 'HOLD_1H',
+        holdLabel: 'Manual trade',
+        notes: rawNote ? `MANUAL: ${rawNote}` : 'MANUAL: Demo Buy',
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      acct.openPositions = [pos, ...acct.openPositions];
+      acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
+      acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
+      pushServerAiLog(acct, {
+        action: 'BUY',
+        symbol: q.symbol,
+        priceEur: entryPriceEur,
+        amountEur: costEur,
+        reason: rawNote || 'Manual demo buy',
+      });
+      persistAiStateToDisk();
+      res.json(serializeAiState(acct));
+      return;
+    }
+
+    let candidate: ServerAiScoredPick | undefined;
+    if (requestedSymbol) {
+      const q = quotesMap.get(requestedSymbol);
+      if (!q || q.priceEur <= 0) {
+        res.status(404).json({ error: `Live quote for ${requestedSymbol} not found.` });
+        return;
+      }
+      if (acct.openPositions.some((p) => p.symbol === requestedSymbol)) {
+        res.status(409).json({ error: `You already hold ${requestedSymbol} in your demo account.` });
+        return;
+      }
+      candidate = scoreQuoteForServerAi(q, acct.strategy, accountReturnPct);
+    } else {
+      const held = new Set(acct.openPositions.map((p) => p.symbol));
+      candidate = Array.from(quotesMap.values())
+        .filter((q) => q.priceEur > 0.05 && q.priceEur <= 20 && !held.has(q.symbol))
+        .map((q) => scoreQuoteForServerAi(q, acct.strategy, accountReturnPct))
+        .sort((a, b) => b.score - a.score)
+        .find((p) => p.side !== 'AVOID');
+    }
+
+    if (!candidate) {
+      res.status(409).json({ error: 'No fresh non-bearish stock available right now.' });
+      return;
+    }
+    if (!executeServerAiBuy(acct, candidate, true)) {
+      res.status(409).json({ error: 'Not enough free cash left. Close a trade or update balance.' });
+      return;
+    }
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI buy error:', err);
+    res.status(500).json({ error: 'Unable to execute buy.' });
+  }
+});
+
+app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const body = parseJsonBody(req.body);
+    const positionId = typeof body.positionId === 'string' ? body.positionId.trim() : '';
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(positionId)) {
+      res.status(400).json({ error: 'Invalid position ID.' });
+      return;
+    }
+    const acct = getOrCreateSingleAccount(ownerId);
+    const pos = acct.openPositions.find((p) => p.id === positionId);
+    if (!pos) {
+      res.status(404).json({ error: 'Open position not found.' });
+      return;
+    }
+    const fx = await getFxRates();
+    const liveQuote = await fetchYahooQuote(pos.symbol, fx);
+    const exitPriceEur = liveQuote?.priceEur ?? pos.entryPriceEur;
+    executeServerAiClose(acct, pos, exitPriceEur, 'Manual close by user');
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI close error:', err);
+    res.status(500).json({ error: 'Unable to close position.' });
+  }
+});
+
+app.post('/api/ai/reset', createRateLimiter('ai-write', 20, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const body = parseJsonBody(req.body);
+    const rawBalance = Number(body.startingBalanceEur);
+    if (!Number.isFinite(rawBalance) || rawBalance < 1 || rawBalance > 10_000_000) {
+      res.status(400).json({ error: 'Balance must be between €1 and €10,000,000.' });
+      return;
+    }
+    const resetHistory = Boolean(body.resetHistory);
+    const cleanBalance = roundMoney2(rawBalance);
+    const acct = getOrCreateSingleAccount(ownerId);
+
+    if (resetHistory) {
+      acct.startingBalanceEur = cleanBalance;
+      acct.cashBalanceEur = cleanBalance;
+      acct.realizedPnlEur = 0;
+      acct.tradesCount = 0;
+      acct.winsCount = 0;
+      acct.lossesCount = 0;
+      acct.openPositions = [];
+      acct.closedPositions = [];
+      acct.lastStatusMsg = `Demo balance reset to €${cleanBalance.toFixed(2)}.`;
+      pushServerAiLog(acct, {
+        action: 'INFO',
+        symbol: 'ACC',
+        priceEur: 0,
+        amountEur: cleanBalance,
+        reason: `Demo balance reset to €${cleanBalance.toFixed(2)}`,
+      });
+    } else {
+      const delta = cleanBalance - acct.startingBalanceEur;
+      acct.startingBalanceEur = cleanBalance;
+      acct.cashBalanceEur = Math.max(0, Math.min(10_000_000, roundMoney2(acct.cashBalanceEur + delta)));
+      acct.lastStatusMsg = `Starting balance updated to €${cleanBalance.toFixed(2)}.`;
+    }
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI reset error:', err);
+    res.status(500).json({ error: 'Unable to update demo balance.' });
+  }
+});
+
 app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (res.headersSent) {
     next(err);
@@ -2462,6 +3783,26 @@ export function startBackgroundIntel() {
       void refreshShortTermStats();
     }, 45_000);
   }, 2_000);
+}
+
+let shutdownFlushBound = false;
+export function startServerAiLoop() {
+  if (aiLoopIntervalId || process.env.VERCEL) return;
+  loadAiStateFromDisk();
+  if (!shutdownFlushBound) {
+    shutdownFlushBound = true;
+    const flushAndKeep = () => {
+      if (aiAccounts.size > 0) persistAiStateToDisk();
+    };
+    process.once('SIGTERM', flushAndKeep);
+    process.once('SIGINT', flushAndKeep);
+  }
+  setTimeout(() => {
+    void runAllActiveServerAiTicks();
+    aiLoopIntervalId = setInterval(() => {
+      void runAllActiveServerAiTicks();
+    }, 1_000);
+  }, 1_000);
 }
 
 export { app };

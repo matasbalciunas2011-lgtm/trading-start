@@ -101,7 +101,7 @@ export function AlertsView({
         <div className="space-y-1">
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">Alerts</h1>
           <p className="text-xs text-zinc-400">
-            Bellwatch checks every live price update automatically. Get a pop-up notification and optional sound when a stock moves how you want.
+            Balt Trading checks every live price update automatically. Get a pop-up notification and optional sound when a stock moves how you want.
           </p>
         </div>
 

@@ -205,3 +205,57 @@ export interface TriggeredAlertEvent {
   priceEur: number;
   triggeredAtMs: number;
 }
+
+export interface ServerAiPosition {
+  id: string;
+  symbol: string;
+  name: string;
+  status: 'open' | 'closed';
+  shares: number;
+  entryPriceEur: number;
+  stopLossEur: number;
+  target1Eur: number;
+  target2Eur: number;
+  peakPriceEur: number;
+  exitPriceEur?: number;
+  realizedPnlEur?: number;
+  holdHorizon: 'SCALP' | 'HOLD_1H';
+  holdLabel: string;
+  notes: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  closedAtMs?: number;
+}
+
+export interface ServerAiLogEntry {
+  id: string;
+  timeMs: number;
+  action: 'BUY' | 'SELL' | 'INFO';
+  symbol: string;
+  priceEur: number;
+  amountEur?: number;
+  pnlEur?: number;
+  reason: string;
+}
+
+export interface ServerAiState {
+  scope: 'shared_pin' | 'user';
+  enabled: boolean;
+  strategy: 'scalp5' | 'conservative' | 'balanced' | 'aggressive';
+  startingBalanceEur: number;
+  cashBalanceEur: number;
+  realizedPnlEur: number;
+  tradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  startedAtMs: number | null;
+  stoppedAtMs: number | null;
+  lastTickAtMs: number | null;
+  totalTicks: number;
+  lastStatusMsg: string | null;
+  openPositions: ServerAiPosition[];
+  closedPositions: ServerAiPosition[];
+  logs: ServerAiLogEntry[];
+  serverContinuousLoop: boolean;
+  activeBackgroundCount: number;
+}

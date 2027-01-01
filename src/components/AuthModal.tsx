@@ -189,7 +189,7 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <h2 id="auth-modal-title" className="text-lg font-bold text-white">
-              {mode === 'signin' ? 'Sign in to Bellwatch' : 'Create your account'}
+              {mode === 'signin' ? 'Sign in to Balt Trading' : 'Create your account'}
             </h2>
             <p className="text-xs text-zinc-400">
               Your personal demo balance, trades, statistics, and alerts are saved securely on the server.

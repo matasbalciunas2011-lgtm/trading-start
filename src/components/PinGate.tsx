@@ -115,7 +115,7 @@ export function PinGate({ onUnlocked }: PinGateProps) {
           <div className="flex h-12 w-12 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900">
             <Lock className="h-5 w-5 text-white" />
           </div>
-          <h1 className="text-xl font-bold tracking-tight text-white">Bellwatch</h1>
+          <h1 className="text-xl font-bold tracking-tight text-white">Balt Trading</h1>
           <p className="text-xs text-zinc-400">
             Enter app PIN to continue
           </p>

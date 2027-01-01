@@ -40,10 +40,13 @@ import { AuthModal } from './components/AuthModal';
 import { ScannerView } from './components/ScannerView';
 import { CandleChartView } from './components/CandleChartView';
 import { PortfolioView } from './components/PortfolioView';
+import { ServerAiPanel } from './components/ServerAiPanel';
 import { AlertsView } from './components/AlertsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   apiFetch,
+  getPinToken,
+  setFirebaseIdTokenGetter,
   setOnPinUnauthorized,
   setPinToken,
   withPinTokenQuery,
@@ -54,6 +57,7 @@ import type {
   AppTab,
   DemoAccountRecord,
   PositionRecord,
+  ServerAiState,
   StockQuote,
   TriggeredAlertEvent,
 } from './types';
@@ -79,7 +83,7 @@ function playSoftChime() {
   }
 }
 
-function BellwatchApp() {
+function BaltTradingApp() {
   const [pinUnlocked, setPinUnlocked] = useState(false);
   const [activeTab, setActiveTab] = useState<AppTab>('scanner');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('SOUN');
@@ -117,21 +121,27 @@ function BellwatchApp() {
   const firedAlertIdsRef = useRef<Set<string>>(new Set());
   const demoInitAttemptedRef = useRef<string | null>(null);
 
-  // Persistent app-wide AI Auto-Trading state (NEVER stops until user clicks Stop AI!)
-  const [aiEnabled, setAiEnabled] = useState(false);
+  // Single persistent 24/7 Demo Account (AI Mode ON/OFF — NEVER stops on logout, lock, or closed tab!)
+  const [serverAiState, setServerAiState] = useState<ServerAiState | null>(null);
   const [aiStrategy, setAiStrategy] = useState<AiStrategy>('scalp5');
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
   const [aiLogs, setAiLogs] = useState<AiLogEntry[]>([]);
   const [lastAiCheckMs, setLastAiCheckMs] = useState<number | null>(null);
-  const lastAiBuyMsRef = useRef(0);
-  const aiTickBusyRef = useRef(false);
-  const peakPricesRef = useRef<Map<string, number>>(new Map());
+  const aiEnabled = Boolean(serverAiState?.enabled);
+
+  useEffect(() => {
+    setFirebaseIdTokenGetter(async () => {
+      if (!auth.currentUser) return null;
+      return auth.currentUser.getIdToken();
+    });
+    return () => setFirebaseIdTokenGetter(null);
+  }, []);
 
   useEffect(() => {
     setOnPinUnauthorized(() => {
       setPinUnlocked(false);
-      setAiEnabled(false);
     });
     return () => setOnPinUnauthorized(null);
   }, []);
@@ -293,7 +303,7 @@ function BellwatchApp() {
         Notification.permission === 'granted'
       ) {
         try {
-          new Notification(`Bellwatch · ${event.symbol}`, {
+          new Notification(`Balt Trading · ${event.symbol}`, {
             body: `${event.label} (${formatEur(event.priceEur)})`,
           });
         } catch {
@@ -398,14 +408,19 @@ function BellwatchApp() {
   }, [activeToast]);
 
   const handleSignOut = async () => {
+    // Do NOT stop the server AI on logout — it runs until the user manually clicks Stop AI!
     await signOutUser();
   };
 
   const handleLockApp = () => {
+    // Do NOT stop the server AI on lock — revoke only the session token immediately.
+    const token = getPinToken();
     setPinToken(null);
     setPinUnlocked(false);
-    setAiEnabled(false);
-    void fetch('/api/auth/pin-logout', { method: 'POST' });
+    void fetch('/api/auth/pin-logout', {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
   };
 
   const handleTabChange = (tab: AppTab) => {
@@ -559,195 +574,127 @@ function BellwatchApp() {
     [quotes, aiStrategy, accountReturnPct]
   );
 
-  const pushAiLog = useCallback((entry: Omit<AiLogEntry, 'id' | 'timeMs'>) => {
-    setAiLogs((prev) =>
-      [
-        {
-          id: `ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          timeMs: Date.now(),
-          ...entry,
-        },
-        ...prev,
-      ].slice(0, 20)
-    );
+  const applyServerAiState = useCallback((data: ServerAiState) => {
+    setServerAiState(data);
+    setAiStrategy(data.strategy);
   }, []);
 
-  const executeAiBuy = useCallback(
-    async (pick: AiPick, isManualTrigger = false) => {
-      if (!user) {
-        openAuth('signin');
-        return false;
-      }
-      if (!emailVerifiedState) {
-        setAiStatusMsg('Verify your email first before AI can save demo trades.');
-        return false;
-      }
-      const cash = demoAccount?.cashBalanceEur ?? 100;
-      const openAiCount = openPositions.filter(isAiPosition).length;
-      if (openPositions.some((p) => p.symbol === pick.quote.symbol)) {
-        if (isManualTrigger) setAiStatusMsg(`You already hold ${pick.quote.symbol}.`);
-        return false;
-      }
-      if (!isManualTrigger && openAiCount >= aiStrategyCfg.maxOpenPositions) {
-        return false;
-      }
-      const targetEur = Math.min(cash, Math.max(5, Math.round(cash * pick.allocationPct * 100) / 100));
-      if (cash < 2) {
-        if (isManualTrigger) setAiStatusMsg('Not enough free cash left. Sell a trade or add demo balance.');
-        return false;
-      }
-      const amountEur = Math.min(cash, targetEur);
-      const entryPriceEur = pick.quote.priceEur;
-      const shares = Math.round((amountEur / entryPriceEur) * 10000) / 10000;
-      if (shares <= 0 || shares * entryPriceEur > cash + 0.01) return false;
+  const syncServerAiState = useCallback(async () => {
+    if (!pinUnlocked || !authReady) return;
+    try {
+      const resp = await apiFetch('/api/ai/state');
+      if (!resp.ok) return;
+      applyServerAiState((await resp.json()) as ServerAiState);
+    } catch {
+      // silent retry on next poll
+    }
+  }, [pinUnlocked, authReady, applyServerAiState]);
 
-      const reasonSummary = pick.reasons.join(' · ');
-      const note = `AI: ${aiStrategyCfg.label} (${pick.score}/100) · ${reasonSummary}`.slice(0, 290);
-      await openDemoPosition(user.uid, {
-        symbol: pick.quote.symbol,
-        name: pick.quote.name,
-        shares,
-        entryPriceEur,
-        stopLossEur: pick.stopLossEur,
-        target1Eur: pick.target1Eur,
-        target2Eur: pick.target2Eur,
-        notes: note,
-      });
-      lastAiBuyMsRef.current = Date.now();
-      pushAiLog({
-        action: 'BUY',
-        symbol: pick.quote.symbol,
-        priceEur: entryPriceEur,
-        amountEur: Math.round(shares * entryPriceEur * 100) / 100,
-        reason: `${pick.score}/100 · ${reasonSummary}`,
-      });
-      setAiStatusMsg(
-        `Bought ${formatEur(shares * entryPriceEur)} of ${pick.quote.symbol} at ${formatEur(entryPriceEur)}`
-      );
-      return true;
+  // Keep UI synced with the single persistent Demo Account every 1s (closing tab NEVER stops AI Mode!)
+  useEffect(() => {
+    if (!pinUnlocked || !authReady) return;
+    void syncServerAiState();
+    const id = window.setInterval(() => {
+      void syncServerAiState();
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [pinUnlocked, authReady, user?.uid, syncServerAiState]);
+
+  const postServerAiAction = useCallback(
+    async (endpoint: string, payload?: Record<string, unknown>) => {
+      setAiError(null);
+      setAiBusy(true);
+      try {
+        const resp = await apiFetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload ?? {}),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || `Request failed (HTTP ${resp.status}).`);
+        }
+        applyServerAiState(data as ServerAiState);
+      } catch (err) {
+        setAiError(err instanceof Error ? err.message : 'Action failed.');
+        throw err;
+      } finally {
+        setAiBusy(false);
+      }
     },
-    [user, emailVerifiedState, demoAccount, openPositions, aiStrategyCfg, openAuth, pushAiLog]
+    [applyServerAiState]
   );
 
-  const handleRunAiPickNow = useCallback(async () => {
-    setAiStatusMsg(null);
-    const held = new Set(openPositions.map((p) => p.symbol));
-    const candidate = topAiPicks.find(
-      (p) => !held.has(p.quote.symbol) && p.side !== 'AVOID'
-    );
-    if (!candidate) {
-      setAiStatusMsg('No fresh non-bearish stock available right now (or all top picks are already open).');
-      return;
-    }
-    setAiBusy(true);
-    try {
-      await executeAiBuy(candidate, true);
-    } catch (err) {
-      setAiStatusMsg(err instanceof Error ? err.message : 'AI buy failed.');
-    } finally {
-      setAiBusy(false);
-    }
-  }, [openPositions, topAiPicks, executeAiBuy]);
+  const handleStartServerAi = useCallback(() => {
+    void postServerAiAction('/api/ai/start', { strategy: aiStrategy }).catch(() => {});
+  }, [postServerAiAction, aiStrategy]);
+
+  const handleStopServerAi = useCallback(() => {
+    void postServerAiAction('/api/ai/stop').catch(() => {});
+  }, [postServerAiAction]);
+
+  const handleChangeServerAiStrategy = useCallback(
+    (next: AiStrategy) => {
+      setAiStrategy(next);
+      void postServerAiAction('/api/ai/strategy', { strategy: next }).catch(() => {});
+    },
+    [postServerAiAction]
+  );
+
+  const handleServerAiBuyNow = useCallback(() => {
+    void postServerAiAction('/api/ai/buy').catch(() => {});
+  }, [postServerAiAction]);
+
+  const handleServerManualBuy = useCallback(
+    async (order: {
+      symbol: string;
+      amountEur?: number;
+      shares?: number;
+      stopLossEur?: number;
+      target1Eur?: number;
+      target2Eur?: number;
+      notes?: string;
+    }) => {
+      await postServerAiAction('/api/ai/buy', { ...order, manual: true });
+    },
+    [postServerAiAction]
+  );
+
+  const handleServerAiClose = useCallback(
+    (positionId: string) => {
+      void postServerAiAction('/api/ai/close', { positionId }).catch(() => {});
+    },
+    [postServerAiAction]
+  );
+
+  const handleServerAiReset = useCallback(
+    async (startingBalanceEur: number, resetHistory: boolean) => {
+      await postServerAiAction('/api/ai/reset', { startingBalanceEur, resetHistory });
+    },
+    [postServerAiAction]
+  );
+
+  const executeAiBuy = useCallback(
+    async (pick: AiPick) => {
+      try {
+        await postServerAiAction('/api/ai/buy', { symbol: pick.quote.symbol });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [postServerAiAction]
+  );
 
   const handleToggleAi = useCallback(() => {
-    if (!user) {
-      openAuth('signin');
-      return;
+    if (aiEnabled) {
+      handleStopServerAi();
+    } else {
+      handleStartServerAi();
     }
-    setAiStatusMsg(null);
-    setAiEnabled((v) => !v);
-  }, [user, openAuth]);
+  }, [aiEnabled, handleStopServerAi, handleStartServerAi]);
 
-  const openPositionsRef = useRef(openPositions);
-  const topAiPicksRef = useRef(topAiPicks);
-  const accountReturnPctRef = useRef(accountReturnPct);
-  const executeAiBuyRef = useRef(executeAiBuy);
-  const pushAiLogRef = useRef(pushAiLog);
-  openPositionsRef.current = openPositions;
-  topAiPicksRef.current = topAiPicks;
-  accountReturnPctRef.current = accountReturnPct;
-  executeAiBuyRef.current = executeAiBuy;
-  pushAiLogRef.current = pushAiLog;
-
-  // Continuous 1-second AI Trading loop — NEVER stops until the user clicks Stop AI!
-  useEffect(() => {
-    if (!pinUnlocked || !aiEnabled || !user || !emailVerifiedState) return;
-
-    const runCycle = async () => {
-      if (aiTickBusyRef.current) return;
-      if (quotesMapRef.current.size === 0) return;
-      aiTickBusyRef.current = true;
-      setLastAiCheckMs(Date.now());
-      try {
-        const liveOpen = openPositionsRef.current;
-        const liveReturn = accountReturnPctRef.current;
-        // 1) Check all open AI trades for take-profit, breakeven shield, profit ratchet, stop-loss, or bearish/dilution news exit
-        const exitDecision = evaluateAiExit(
-          liveOpen,
-          quotesMapRef.current,
-          peakPricesRef.current,
-          aiStrategy,
-          liveReturn
-        );
-        if (exitDecision) {
-          const pnlEur =
-            Math.round(
-              exitDecision.position.shares *
-                (exitDecision.exitPriceEur - exitDecision.position.entryPriceEur) *
-                100
-            ) / 100;
-          await closeDemoPosition(
-            user.uid,
-            exitDecision.position.id,
-            exitDecision.exitPriceEur,
-            exitDecision.position.notes
-          );
-          peakPricesRef.current.delete(exitDecision.position.id);
-          pushAiLogRef.current({
-            action: 'SELL',
-            symbol: exitDecision.position.symbol,
-            priceEur: exitDecision.exitPriceEur,
-            pnlEur,
-            reason: exitDecision.reason,
-          });
-          setAiStatusMsg(
-            `Sold ${exitDecision.position.symbol} at ${formatEur(exitDecision.exitPriceEur)} (${formatSignedEur(pnlEur)})`
-          );
-          return;
-        }
-
-        // 2) Keep buying top qualifying stocks up to strategy maxOpenPositions (no trade-count limit!)
-        if (Date.now() - lastAiBuyMsRef.current < aiStrategyCfg.buyCooldownMs) return;
-        const openAiCount = liveOpen.filter(isAiPosition).length;
-        if (openAiCount >= aiStrategyCfg.maxOpenPositions) return;
-
-        const held = new Set(liveOpen.map((p) => p.symbol));
-        const pick = topAiPicksRef.current.find((p) => !held.has(p.quote.symbol) && p.side === 'BUY');
-        if (pick) {
-          await executeAiBuyRef.current(pick, false);
-        }
-      } catch (err) {
-        setAiStatusMsg(err instanceof Error ? err.message : 'AI check retrying...');
-      } finally {
-        aiTickBusyRef.current = false;
-      }
-    };
-
-    void runCycle();
-    const id = window.setInterval(() => {
-      void runCycle();
-    }, aiStrategyCfg.cycleIntervalMs);
-    return () => window.clearInterval(id);
-  }, [
-    pinUnlocked,
-    aiEnabled,
-    aiStrategy,
-    user,
-    emailVerifiedState,
-    aiStrategyCfg.maxOpenPositions,
-    aiStrategyCfg.buyCooldownMs,
-    aiStrategyCfg.cycleIntervalMs,
-  ]);
+  const handleRunAiPickNow = handleServerAiBuyNow;
 
   if (!pinUnlocked) {
     return <PinGate onUnlocked={() => setPinUnlocked(true)} />;
@@ -801,7 +748,16 @@ function BellwatchApp() {
             onBack={() => setActiveTab('scanner')}
             isWatched={watchlist.includes(selectedSymbol)}
             onToggleWatch={(sym) => void handleToggleWatch(sym)}
-            onLogPosition={handleCreatePosition}
+            onLogPosition={(input) =>
+              handleServerManualBuy({
+                symbol: input.symbol,
+                shares: input.shares,
+                stopLossEur: input.stopLossEur,
+                target1Eur: input.target1Eur,
+                target2Eur: input.target2Eur,
+                notes: input.notes,
+              })
+            }
             onQuickAlert={handleCreateAlert}
             onSelectSymbol={handleSelectSymbol}
           />
@@ -809,32 +765,42 @@ function BellwatchApp() {
 
         {activeTab === 'portfolio' && (
           <PortfolioView
-            demoAccount={demoAccount}
-            positions={positions}
+            serverAiNode={
+              <ServerAiPanel
+                aiState={serverAiState}
+                aiBusy={aiBusy}
+                aiError={aiError}
+                quotesMap={quotesMap}
+                quotesCount={quotes.length}
+                isSignedIn={Boolean(user)}
+                onStartAi={handleStartServerAi}
+                onStopAi={handleStopServerAi}
+                onChangeStrategy={handleChangeServerAiStrategy}
+                onBuyTopPick={handleServerAiBuyNow}
+                onManualBuy={handleServerManualBuy}
+                onClosePosition={handleServerAiClose}
+                onResetBalance={handleServerAiReset}
+                onSelectSymbol={handleSelectSymbol}
+                onDismissError={() => setAiError(null)}
+              />
+            }
+            serverAiState={serverAiState}
             quotes={quotes}
             quotesMap={quotesMap}
             isSignedIn={Boolean(user)}
             emailVerified={emailVerifiedState}
-            aiEnabled={aiEnabled}
             aiStrategy={aiStrategy}
             aiBusy={aiBusy}
-            aiStatusMsg={aiStatusMsg}
-            aiLogs={aiLogs}
-            lastAiCheckMs={lastAiCheckMs}
             topAiPicks={topAiPicks}
-            onToggleAi={handleToggleAi}
-            onChangeAiStrategy={setAiStrategy}
-            onRunAiPickNow={() => void handleRunAiPickNow()}
-            onExecuteAiBuy={(pick) => executeAiBuy(pick, true)}
+            onExecuteAiBuy={executeAiBuy}
+            onManualBuySymbol={(q, amt) =>
+              handleServerManualBuy({ symbol: q.symbol, amountEur: amt })
+            }
+            onCloseServerPosition={handleServerAiClose}
             onOpenAuth={openAuth}
             onResendVerification={resendVerificationEmail}
             onCheckVerification={handleCheckVerification}
-            onSetBalance={handleSetBalance}
             onSelectSymbol={handleSelectSymbol}
-            onCreatePosition={handleCreatePosition}
-            onClosePosition={handleClosePosition}
-            onDeletePosition={handleDeletePosition}
-            onUpdateLevels={handleUpdatePositionLevels}
           />
         )}
 
@@ -930,7 +896,7 @@ function BellwatchApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <BellwatchApp />
+      <BaltTradingApp />
     </ErrorBoundary>
   );
 }

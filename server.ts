@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import { app, startBackgroundIntel } from './api/index.ts';
+import { app, startBackgroundIntel, startServerAiLoop } from './api/index.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -29,8 +29,9 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Bellwatch server running on http://localhost:${PORT}`);
+    console.log(`Balt Trading server running on http://localhost:${PORT}`);
     startBackgroundIntel();
+    startServerAiLoop();
   });
 }
 

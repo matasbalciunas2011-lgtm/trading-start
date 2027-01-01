@@ -42,7 +42,7 @@ export function TopNav({
           onClick={() => onTabChange('scanner')}
           className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300 rounded-sm"
         >
-          Bellwatch
+          Balt Trading
         </button>
 
         <nav className="flex items-center gap-4 overflow-x-auto sm:gap-7" aria-label="Primary">

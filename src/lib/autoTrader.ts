@@ -67,10 +67,10 @@ export const AI_STRATEGY_CONFIG: Record<
 > = {
   scalp5: {
     label: '5% Goal (Capital Shield)',
-    description: 'Strict downside protection, fast breakeven lock & multi-stock scalping targeting +5%/day',
+    description: 'Bigger focused trades (~32% each), strict stops & fast breakeven lock targeting +5%/day',
     minScoreToBuy: 50,
-    maxOpenPositions: 5,
-    allocationPct: 0.18,
+    maxOpenPositions: 3,
+    allocationPct: 0.32,
     allowExtremeRisk: false,
     stopLossPct: 1.2,
     takeProfitPct: 3.0,
@@ -85,10 +85,10 @@ export const AI_STRATEGY_CONFIG: Record<
   },
   conservative: {
     label: 'Steady',
-    description: 'Lower-risk picks, tight breakeven shield, avoids Extreme swings',
+    description: 'Focused lower-risk picks (~30% each), tight breakeven shield, avoids Extreme swings',
     minScoreToBuy: 56,
-    maxOpenPositions: 4,
-    allocationPct: 0.2,
+    maxOpenPositions: 3,
+    allocationPct: 0.3,
     allowExtremeRisk: false,
     stopLossPct: 1.5,
     takeProfitPct: 4.0,
@@ -103,10 +103,10 @@ export const AI_STRATEGY_CONFIG: Record<
   },
   balanced: {
     label: 'Balanced',
-    description: 'Mix of momentum, real news catalysts & dip setups with tight profit locks',
+    description: 'Mix of momentum, real news catalysts & dip setups (~32% each) with tight profit locks',
     minScoreToBuy: 52,
-    maxOpenPositions: 5,
-    allocationPct: 0.18,
+    maxOpenPositions: 3,
+    allocationPct: 0.32,
     allowExtremeRisk: true,
     stopLossPct: 2.0,
     takeProfitPct: 5.5,
@@ -121,10 +121,10 @@ export const AI_STRATEGY_CONFIG: Record<
   },
   aggressive: {
     label: 'Fast Movers',
-    description: 'Up to 7 volatile stocks targeting big real intraday swings with breakeven locks',
+    description: 'Up to 4 volatile stocks (~24% each) targeting big real intraday swings with breakeven locks',
     minScoreToBuy: 46,
-    maxOpenPositions: 7,
-    allocationPct: 0.14,
+    maxOpenPositions: 4,
+    allocationPct: 0.24,
     allowExtremeRisk: true,
     stopLossPct: 2.8,
     takeProfitPct: 8.5,
@@ -145,7 +145,7 @@ export function getAiRiskState(strategy: AiStrategy, accountReturnPct = 0): AiRi
     return {
       mode: 'profit_lock',
       label: 'Profit Shield Active (+5% reached)',
-      sizeMultiplier: 0.55,
+      sizeMultiplier: 0.75,
       extraMinScore: 10,
       tightStopScale: 0.7,
     };
@@ -154,7 +154,7 @@ export function getAiRiskState(strategy: AiStrategy, accountReturnPct = 0): AiRi
     return {
       mode: 'drawdown_brake',
       label: 'Drawdown Brake Active',
-      sizeMultiplier: 0.5,
+      sizeMultiplier: 0.7,
       extraMinScore: 12,
       tightStopScale: 0.75,
     };
@@ -319,7 +319,7 @@ export function scoreStockForAi(
     holdHorizon: horizonInfo.horizon,
     holdLabel: horizonInfo.label,
     reasons: [horizonInfo.label, ...reasons].slice(0, 3),
-    allocationPct: Math.max(0.08, Math.round(cfg.allocationPct * riskState.sizeMultiplier * 100) / 100),
+    allocationPct: Math.max(0.18, Math.round(cfg.allocationPct * riskState.sizeMultiplier * 100) / 100),
     stopLossEur,
     target1Eur,
     target2Eur,

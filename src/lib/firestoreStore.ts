@@ -84,18 +84,26 @@ export async function initializeDemoAccount(
   startingBalanceEur = DEFAULT_DEMO_BALANCE_EUR
 ): Promise<void> {
   const path = `users/${uid}/account/profile`;
+  const accountRef = doc(db, `users/${uid}/account`, 'profile');
   const cleanBalance = Math.max(1, Math.min(10_000_000, roundMoney(Number(startingBalanceEur))));
   try {
-    await setDoc(doc(db, `users/${uid}/account`, 'profile'), {
-      ownerId: uid,
-      startingBalanceEur: cleanBalance,
-      cashBalanceEur: cleanBalance,
-      realizedPnlEur: 0,
-      tradesCount: 0,
-      winsCount: 0,
-      lossesCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const existing = await tx.get(accountRef);
+      if (existing.exists()) {
+        // Never overwrite a returning user's existing demo account
+        return;
+      }
+      tx.set(accountRef, {
+        ownerId: uid,
+        startingBalanceEur: cleanBalance,
+        cashBalanceEur: cleanBalance,
+        realizedPnlEur: 0,
+        tradesCount: 0,
+        winsCount: 0,
+        lossesCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);

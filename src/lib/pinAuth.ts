@@ -1,5 +1,6 @@
 let inMemoryPinToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
+let firebaseIdTokenGetter: (() => Promise<string | null>) | null = null;
 
 export function setPinToken(token: string | null) {
   inMemoryPinToken = token;
@@ -13,6 +14,10 @@ export function setOnPinUnauthorized(cb: (() => void) | null) {
   onUnauthorizedCallback = cb;
 }
 
+export function setFirebaseIdTokenGetter(getter: (() => Promise<string | null>) | null) {
+  firebaseIdTokenGetter = getter;
+}
+
 export function withPinTokenQuery(url: string): string {
   if (!inMemoryPinToken) return url;
   const sep = url.includes('?') ? '&' : '?';
@@ -24,10 +29,28 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
   if (inMemoryPinToken) {
     headers.set('Authorization', `Bearer ${inMemoryPinToken}`);
   }
+  if (input.startsWith('/api/ai') && firebaseIdTokenGetter) {
+    try {
+      const fbToken = await firebaseIdTokenGetter();
+      if (fbToken) {
+        headers.set('X-Firebase-Id-Token', fbToken);
+      }
+    } catch {
+      // ignore transient token lookup error
+    }
+  }
   const resp = await fetch(input, { ...init, headers });
-  if (resp.status === 401 && inMemoryPinToken) {
+  if (resp.status === 401 && inMemoryPinToken && !input.startsWith('/api/ai')) {
     inMemoryPinToken = null;
     onUnauthorizedCallback?.();
+  } else if (resp.status === 401 && inMemoryPinToken && input.startsWith('/api/ai')) {
+    // Only lock app if the PIN token itself was rejected, not a stale Firebase ID token
+    const cloned = resp.clone();
+    const data = (await cloned.json().catch(() => ({}))) as { error?: string };
+    if (data.error?.toLowerCase().includes('app is locked')) {
+      inMemoryPinToken = null;
+      onUnauthorizedCallback?.();
+    }
   }
   return resp;
 }
