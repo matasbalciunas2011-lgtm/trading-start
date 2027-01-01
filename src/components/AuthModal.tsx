@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Lock, Mail, User as UserIcon, X } from 'lucide-react';
 import {
+  checkCurrentDomainAuthorized,
   firebaseProjectId,
   signInWithEmail,
   signInWithGoogle,
@@ -102,6 +103,8 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedDomain, setCopiedDomain] = useState(false);
 
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
+
   useEffect(() => {
     if (open) {
       setMode(initialMode);
@@ -109,6 +112,20 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
       setNotice(null);
       setCopiedDomain(false);
       setShowEmailForm(false);
+      setUnauthorizedHost(null);
+      let cancelled = false;
+      void checkCurrentDomainAuthorized().then((res) => {
+        if (!cancelled && res.checked && !res.authorized && res.hostname) {
+          setUnauthorizedHost(res.hostname);
+          setError({
+            message: `Google sign-in is blocked on "${res.hostname}" by Firebase until this domain is added to Authorized domains.`,
+            unauthorizedDomain: res.hostname,
+          });
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [open, initialMode]);
 
@@ -126,7 +143,14 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
     }
   };
 
-  const handleGoogle = async () => {
+  const handleGoogle = async (bypassDomainCheck = false) => {
+    if (!bypassDomainCheck && unauthorizedHost) {
+      setError({
+        message: `Google sign-in is blocked on "${unauthorizedHost}" by Firebase until this domain is added to Authorized domains.`,
+        unauthorizedDomain: unauthorizedHost,
+      });
+      return;
+    }
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -242,15 +266,26 @@ export function AuthModal({ open, initialMode = 'signin', onClose, onSuccess }: 
                     {copiedDomain ? 'Copied' : 'Copy'}
                   </button>
                 </div>
-                <a
-                  href={consoleAuthSettingsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-white underline hover:text-zinc-300"
-                >
-                  Open Firebase Auth Settings
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5">
+                  <a
+                    href={consoleAuthSettingsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-white underline hover:text-zinc-300"
+                  >
+                    Open Firebase Auth Settings
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                  {unauthorizedHost && (
+                    <button
+                      type="button"
+                      onClick={() => void handleGoogle(true)}
+                      className="text-zinc-400 underline hover:text-zinc-200"
+                    >
+                      Try popup anyway
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>

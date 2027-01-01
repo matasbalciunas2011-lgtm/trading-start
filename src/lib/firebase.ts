@@ -19,6 +19,36 @@ export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export async function checkCurrentDomainAuthorized(): Promise<{
+  checked: boolean;
+  authorized: boolean;
+  hostname: string;
+}> {
+  const hostname = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+  if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1') {
+    return { checked: false, authorized: true, hostname };
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects?key=${encodeURIComponent(firebaseConfig.apiKey)}`
+    );
+    if (!resp.ok) return { checked: false, authorized: true, hostname };
+    const data = (await resp.json()) as { authorizedDomains?: unknown };
+    if (!Array.isArray(data.authorizedDomains)) {
+      return { checked: false, authorized: true, hostname };
+    }
+    const allowed = data.authorizedDomains.map((d) => String(d).toLowerCase());
+    const isAllowed = allowed.some((entry) => {
+      if (entry === hostname) return true;
+      if (entry.startsWith('*.') && hostname.endsWith(entry.slice(1))) return true;
+      return false;
+    });
+    return { checked: true, authorized: isAllowed, hostname };
+  } catch {
+    return { checked: false, authorized: true, hostname };
+  }
+}
+
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
 }
