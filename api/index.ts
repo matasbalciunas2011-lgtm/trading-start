@@ -3324,6 +3324,20 @@ interface ServerAiLogEntry {
   reason: string;
 }
 
+interface PendingAiOrderServer {
+  id: string;
+  symbol: string;
+  name: string;
+  mode: 'AI' | 'MANUAL';
+  reservedEur: number;
+  estimatedPriceEur: number;
+  stopLossEur?: number;
+  target1Eur?: number;
+  target2Eur?: number;
+  notes?: string;
+  createdAtMs: number;
+}
+
 interface ServerAiAccountState {
   accountKey: string;
   ownerId: string;
@@ -3345,6 +3359,7 @@ interface ServerAiAccountState {
   totalTicks: number;
   stateUpdatedAtMs?: number;
   lastStatusMsg: string | null;
+  pendingOrders: PendingAiOrderServer[];
   openPositions: ServerAiPosition[];
   closedPositions: ServerAiPosition[];
   logs: ServerAiLogEntry[];
@@ -3497,6 +3512,7 @@ function createFreshAiAccount(
     totalTicks: 0,
     stateUpdatedAtMs: Date.now(),
     lastStatusMsg: null,
+    pendingOrders: [],
     openPositions: [],
     closedPositions: [],
     logs: [],
@@ -3527,6 +3543,12 @@ function loadAiStateFromDisk() {
         enabled: Boolean(acct.enabled),
         strategy,
         maxOpenPositions: sanitizeMaxOpenPositions(acct.maxOpenPositions ?? 10),
+        pendingOrders: Array.isArray(acct.pendingOrders)
+          ? acct.pendingOrders
+              .map(sanitizeHydratedPendingOrder)
+              .filter((o): o is PendingAiOrderServer => o !== null)
+              .slice(0, 20)
+          : [],
         openPositions: Array.isArray(acct.openPositions) ? acct.openPositions.slice(0, 20) : [],
         closedPositions: Array.isArray(acct.closedPositions) ? acct.closedPositions.slice(0, 100) : [],
         logs: Array.isArray(acct.logs) ? acct.logs.slice(0, 50) : [],
@@ -3747,6 +3769,14 @@ function scoreQuoteForServerAi(
   };
 }
 
+function sumReservedEur(acct: ServerAiAccountState): number {
+  let total = 0;
+  for (const o of acct.pendingOrders ?? []) {
+    if (Number.isFinite(o.reservedEur) && o.reservedEur > 0) total += o.reservedEur;
+  }
+  return roundMoney2(total);
+}
+
 function computeServerAiReturnPct(
   acct: ServerAiAccountState,
   quotesMap: Map<string, StockQuoteServer>
@@ -3757,8 +3787,9 @@ function computeServerAiReturnPct(
     const live = q && q.priceEur > 0 ? estimateT212ServerExecution(q).sellPriceEur : pos.entryPriceEur;
     openVal += pos.shares * live;
   }
+  const reserved = sumReservedEur(acct);
   return acct.startingBalanceEur > 0
-    ? ((acct.cashBalanceEur + openVal - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
+    ? ((acct.cashBalanceEur + reserved + openVal - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
     : 0;
 }
 
@@ -3816,7 +3847,8 @@ function executeServerAiBuy(
     if (!isQuoteRegularMarketOpen(pick.quote, buyMarketStatus)) return false;
   }
   if (acct.openPositions.some((p) => p.symbol === pick.quote.symbol)) return false;
-  if (!isManual && acct.openPositions.length >= maxAllowed) return false;
+  if ((acct.pendingOrders ?? []).some((o) => o.symbol === pick.quote.symbol)) return false;
+  if (!isManual && acct.openPositions.length + (acct.pendingOrders?.length ?? 0) >= maxAllowed) return false;
   if (acct.cashBalanceEur < 2) return false;
 
   // Size each trade off TOTAL account equity divided by chosen max stocks (1 stock = 100%, 2 = 50%, 10 = 10%)
@@ -3826,12 +3858,13 @@ function executeServerAiBuy(
     const liveP = heldQ && heldQ.priceEur > 0 ? estimateT212ServerExecution(heldQ).sellPriceEur : p.entryPriceEur;
     openValueEur += p.shares * liveP;
   }
-  const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + openValueEur);
+  const reservedEur = sumReservedEur(acct);
+  const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + reservedEur + openValueEur);
   const currentReturnPct =
     acct.startingBalanceEur > 0
-      ? ((acct.cashBalanceEur + openValueEur - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
+      ? ((acct.cashBalanceEur + reservedEur + openValueEur - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
       : 0;
-  const allocPct = isManual ? pick.allocationPct : getEffectiveAllocationPct(acct);
+  const allocPct = getEffectiveAllocationPct(acct);
   const desiredEur = roundMoney2(equityEur * allocPct);
   const minTradeEur = acct.cashBalanceEur >= 5 ? 5 : acct.cashBalanceEur;
   const targetEur = Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
@@ -4043,10 +4076,13 @@ function tickSingleAiAccount(
   const maxAllowed = getEffectiveMaxOpenPositions(acct);
   if (
     now - acct.lastBuyAtMs >= cfg.buyCooldownMs &&
-    acct.openPositions.length < maxAllowed &&
+    acct.openPositions.length + (acct.pendingOrders?.length ?? 0) < maxAllowed &&
     acct.cashBalanceEur >= 2
   ) {
-    const held = new Set(acct.openPositions.map((p) => p.symbol));
+    const held = new Set([
+      ...acct.openPositions.map((p) => p.symbol),
+      ...(acct.pendingOrders ?? []).map((o) => o.symbol),
+    ]);
     const updatedReturn = computeServerAiReturnPct(acct, quotesMap);
     const ranked = allQuotes
       .filter(
@@ -4071,31 +4107,247 @@ function tickSingleAiAccount(
   return mutated;
 }
 
+function queuePendingOrder(
+  acct: ServerAiAccountState,
+  quote: StockQuoteServer,
+  mode: 'AI' | 'MANUAL',
+  reservedEur: number,
+  options?: {
+    stopLossEur?: number;
+    target1Eur?: number;
+    target2Eur?: number;
+    notes?: string;
+  }
+): { ok: true; order: PendingAiOrderServer } | { ok: false; error: string } {
+  if (!acct.pendingOrders) acct.pendingOrders = [];
+  if (acct.openPositions.some((p) => p.symbol === quote.symbol)) {
+    return { ok: false, error: `You already hold ${quote.symbol} in your demo account.` };
+  }
+  if (acct.pendingOrders.some((o) => o.symbol === quote.symbol)) {
+    return { ok: false, error: `${quote.symbol} is already queued and waiting for market open.` };
+  }
+  if (acct.pendingOrders.length >= 20) {
+    return { ok: false, error: 'Maximum of 20 pending orders reached. Cancel one first.' };
+  }
+  const cleanReserved = roundMoney2(reservedEur);
+  if (!Number.isFinite(cleanReserved) || cleanReserved < 1) {
+    return { ok: false, error: 'Order amount must be at least €1.00.' };
+  }
+  if (cleanReserved > acct.cashBalanceEur + 0.01) {
+    return {
+      ok: false,
+      error: `Not enough free cash. Order reserves €${cleanReserved.toFixed(2)}, free cash is €${acct.cashBalanceEur.toFixed(2)}.`,
+    };
+  }
+  const actualReserve = Math.min(acct.cashBalanceEur, cleanReserved);
+  const t212Exec = estimateT212ServerExecution(quote);
+  const now = Date.now();
+  const order: PendingAiOrderServer = {
+    id: `ord_${now}_${crypto.randomBytes(4).toString('hex')}`,
+    symbol: quote.symbol,
+    name: quote.name.slice(0, 80),
+    mode,
+    reservedEur: roundMoney2(actualReserve),
+    estimatedPriceEur: t212Exec.buyPriceEur,
+    createdAtMs: now,
+  };
+  if (options?.stopLossEur && Number.isFinite(options.stopLossEur) && options.stopLossEur > 0) {
+    order.stopLossEur = roundPrice(options.stopLossEur);
+  }
+  if (options?.target1Eur && Number.isFinite(options.target1Eur) && options.target1Eur > 0) {
+    order.target1Eur = roundPrice(options.target1Eur);
+  }
+  if (options?.target2Eur && Number.isFinite(options.target2Eur) && options.target2Eur > 0) {
+    order.target2Eur = roundPrice(options.target2Eur);
+  }
+  if (options?.notes) {
+    const cleanedNote = options.notes.replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 200);
+    if (cleanedNote) order.notes = cleanedNote;
+  }
+  acct.pendingOrders = [order, ...acct.pendingOrders];
+  acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - order.reservedEur));
+  acct.stateUpdatedAtMs = now;
+  acct.lastStatusMsg = `Queued ${mode === 'MANUAL' ? 'demo' : 'AI'} buy: €${order.reservedEur.toFixed(2)} of ${quote.symbol} — buys automatically when market opens.`;
+  pushServerAiLog(acct, {
+    action: 'INFO',
+    symbol: quote.symbol,
+    priceEur: t212Exec.buyPriceEur,
+    amountEur: order.reservedEur,
+    reason: `Queued ${mode === 'MANUAL' ? 'demo' : 'AI'} buy until market open (est. T212 +${t212Exec.buyMarkupPct.toFixed(2)}%)`,
+  });
+  return { ok: true, order };
+}
+
+function fillDuePendingOrders(
+  acct: ServerAiAccountState,
+  quotesMap: Map<string, StockQuoteServer>,
+  marketStatus: MarketSessionSummaryServer
+): boolean {
+  if (!acct.pendingOrders || acct.pendingOrders.length === 0) return false;
+  let mutated = false;
+  const remaining: PendingAiOrderServer[] = [];
+  const cfg = SERVER_AI_STRATEGY_CONFIG[acct.strategy];
+  const currentReturnPct = computeServerAiReturnPct(acct, quotesMap);
+
+  for (const ord of acct.pendingOrders) {
+    const q = quotesMap.get(ord.symbol);
+    if (!q || q.priceEur <= 0 || !isQuoteRegularMarketOpen(q, marketStatus)) {
+      remaining.push(ord);
+      continue;
+    }
+
+    mutated = true;
+    if (acct.openPositions.some((p) => p.symbol === ord.symbol)) {
+      acct.cashBalanceEur = roundMoney2(acct.cashBalanceEur + ord.reservedEur);
+      acct.lastStatusMsg = `Refunded queued ${ord.symbol} (€${ord.reservedEur.toFixed(2)}) — already holding.`;
+      pushServerAiLog(acct, {
+        action: 'INFO',
+        symbol: ord.symbol,
+        priceEur: ord.estimatedPriceEur,
+        amountEur: ord.reservedEur,
+        reason: 'Queued order refunded (already held)',
+      });
+      continue;
+    }
+
+    const t212Exec = estimateT212ServerExecution(q);
+    const entryPriceEur = t212Exec.buyPriceEur;
+    let finalShares = Math.round((ord.reservedEur / entryPriceEur) * 10000) / 10000;
+    let costEur = roundMoney2(finalShares * entryPriceEur);
+    if (costEur > ord.reservedEur) {
+      finalShares = Math.floor((ord.reservedEur / entryPriceEur) * 10000) / 10000;
+      costEur = roundMoney2(finalShares * entryPriceEur);
+    }
+    if (!Number.isFinite(finalShares) || finalShares <= 0) {
+      acct.cashBalanceEur = roundMoney2(acct.cashBalanceEur + ord.reservedEur);
+      pushServerAiLog(acct, {
+        action: 'INFO',
+        symbol: ord.symbol,
+        priceEur: entryPriceEur,
+        amountEur: ord.reservedEur,
+        reason: 'Queued order refunded (fill price invalid)',
+      });
+      continue;
+    }
+    const dustRefund = Math.max(0, roundMoney2(ord.reservedEur - costEur));
+    if (dustRefund > 0) {
+      acct.cashBalanceEur = roundMoney2(acct.cashBalanceEur + dustRefund);
+    }
+
+    const now = Date.now();
+    if (ord.mode === 'MANUAL') {
+      const stopLossEur =
+        ord.stopLossEur && ord.stopLossEur > 0 ? roundPrice(ord.stopLossEur) : roundPrice(entryPriceEur * 0.94);
+      const target1Eur =
+        ord.target1Eur && ord.target1Eur > 0 ? roundPrice(ord.target1Eur) : roundPrice(entryPriceEur * 1.1);
+      const target2Eur =
+        ord.target2Eur && ord.target2Eur > 0 ? roundPrice(ord.target2Eur) : roundPrice(entryPriceEur * 1.2);
+      const pos: ServerAiPosition = {
+        id: `man_${now}_${crypto.randomBytes(4).toString('hex')}`,
+        symbol: q.symbol,
+        name: q.name.slice(0, 80),
+        status: 'open',
+        shares: finalShares,
+        entryPriceEur,
+        stopLossEur,
+        target1Eur,
+        target2Eur,
+        peakPriceEur: entryPriceEur,
+        holdHorizon: 'HOLD_1H',
+        holdLabel: 'Manual trade',
+        notes: ord.notes ? `MANUAL: ${ord.notes}` : 'MANUAL: Queued demo buy (filled at open)',
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      acct.openPositions = [pos, ...acct.openPositions];
+      acct.lastStatusMsg = `Filled queued demo buy: €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 3)} (T212 +${t212Exec.buyMarkupPct.toFixed(2)}%)`;
+      pushServerAiLog(acct, {
+        action: 'BUY',
+        symbol: q.symbol,
+        priceEur: entryPriceEur,
+        amountEur: costEur,
+        reason: `Queued demo order filled at market open · T212 +${t212Exec.buyMarkupPct.toFixed(2)}%`,
+      });
+    } else {
+      const pick = scoreQuoteForServerAi(q, acct.strategy, currentReturnPct);
+      const stopPct = Math.max(
+        0.5,
+        cfg.stopLossPct * getServerAiRiskState(acct.strategy, currentReturnPct).tightStopScale
+      );
+      const targetPct = Math.max(5.0, cfg.takeProfitPct);
+      const buyStopLossEur = roundPrice(entryPriceEur * (1 - stopPct / 100));
+      const buyTarget1Eur = roundPrice(entryPriceEur * (1 + targetPct / 100));
+      const buyTarget2Eur = roundPrice(entryPriceEur * (1 + (targetPct * 1.6) / 100));
+      const pos: ServerAiPosition = {
+        id: `ai_${now}_${crypto.randomBytes(4).toString('hex')}`,
+        symbol: q.symbol,
+        name: q.name.slice(0, 80),
+        status: 'open',
+        shares: finalShares,
+        entryPriceEur,
+        stopLossEur: buyStopLossEur,
+        target1Eur: buyTarget1Eur,
+        target2Eur: buyTarget2Eur,
+        peakPriceEur: entryPriceEur,
+        holdHorizon: pick.holdHorizon,
+        holdLabel: pick.holdLabel,
+        notes: `AI: ${cfg.label} (${pick.score}/100) · Filled queued order at open`.slice(0, 290),
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      acct.openPositions = [pos, ...acct.openPositions];
+      acct.lastBuyAtMs = now;
+      acct.lastStatusMsg = `Filled queued AI buy: €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 3)} (T212 +${t212Exec.buyMarkupPct.toFixed(2)}%)`;
+      pushServerAiLog(acct, {
+        action: 'BUY',
+        symbol: q.symbol,
+        priceEur: entryPriceEur,
+        amountEur: costEur,
+        reason: `Queued AI order filled at market open · T212 +${t212Exec.buyMarkupPct.toFixed(2)}%`,
+      });
+    }
+    acct.stateUpdatedAtMs = now;
+  }
+
+  if (mutated) {
+    acct.pendingOrders = remaining;
+    acct.stateUpdatedAtMs = Date.now();
+  }
+  return mutated;
+}
+
 async function runAllActiveServerAiTicks(targetAccountKey?: string): Promise<number> {
   if (aiLoopRunning) return 0;
   loadAiStateFromDisk();
   const activeAccounts = Array.from(aiAccounts.values()).filter(
-    (a) => a.enabled && (!targetAccountKey || a.accountKey === targetAccountKey)
+    (a) =>
+      (a.enabled || (a.pendingOrders?.length ?? 0) > 0) &&
+      (!targetAccountKey || a.accountKey === targetAccountKey)
   );
   if (activeAccounts.length === 0) return 0;
 
   aiLoopRunning = true;
   try {
-    const heldSymbols: string[] = [];
+    const heldAndPendingSymbols: string[] = [];
     for (const a of activeAccounts) {
-      for (const p of a.openPositions) heldSymbols.push(p.symbol);
+      for (const p of a.openPositions) heldAndPendingSymbols.push(p.symbol);
+      for (const o of a.pendingOrders ?? []) heldAndPendingSymbols.push(o.symbol);
     }
-    const quotesMap = await collectLiveMarketQuotesMap(heldSymbols);
+    const quotesMap = await collectLiveMarketQuotesMap(heldAndPendingSymbols);
     if (quotesMap.size === 0) return 0;
+    const marketStatus = computeMarketStatus(Array.from(quotesMap.values()));
 
     let anyMutated = false;
     for (const acct of activeAccounts) {
-      if (tickSingleAiAccount(acct, quotesMap)) {
+      if (fillDuePendingOrders(acct, quotesMap, marketStatus)) {
+        anyMutated = true;
+      }
+      if (acct.enabled && tickSingleAiAccount(acct, quotesMap)) {
         anyMutated = true;
       }
     }
     // Persist every trade/peak update immediately, and heartbeat every 10 ticks (~10s)
-    if (anyMutated || activeAccounts.some((a) => a.totalTicks % 10 === 0)) {
+    if (anyMutated || activeAccounts.some((a) => a.enabled && a.totalTicks % 10 === 0)) {
       persistAiStateToDisk();
     }
     return activeAccounts.length;
@@ -4111,6 +4363,7 @@ function isAiAccountBrandNew(acct: ServerAiAccountState): boolean {
   return (
     acct.totalTicks === 0 &&
     acct.tradesCount === 0 &&
+    (acct.pendingOrders?.length ?? 0) === 0 &&
     acct.openPositions.length === 0 &&
     acct.closedPositions.length === 0 &&
     acct.logs.length === 0 &&
@@ -4147,6 +4400,7 @@ function serializeAiState(acct: ServerAiAccountState) {
     totalTicks: acct.totalTicks,
     stateUpdatedAtMs: acct.stateUpdatedAtMs ?? acct.lastTickAtMs ?? acct.createdAtMs,
     lastStatusMsg: acct.lastStatusMsg,
+    pendingOrders: acct.pendingOrders ?? [],
     openPositions: acct.openPositions,
     closedPositions: acct.closedPositions,
     logs: acct.logs,
@@ -4218,9 +4472,9 @@ app.get('/api/ai/state', createRateLimiter('ai-state', 300, 60_000), async (req,
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
     // On persistent servers the 1s background loop owns ticking so GET stays instant and never blocks UI;
-    // on serverless (Vercel) tick inline whenever >= 950ms elapsed.
+    // on serverless (Vercel) tick inline whenever >= 950ms elapsed (or when queued orders wait for open).
     if (
-      acct.enabled &&
+      (acct.enabled || (acct.pendingOrders?.length ?? 0) > 0) &&
       (process.env.VERCEL
         ? !acct.lastTickAtMs || Date.now() - acct.lastTickAtMs >= 950
         : !aiLoopIntervalId && (!acct.lastTickAtMs || Date.now() - acct.lastTickAtMs > 2_500))
@@ -4233,6 +4487,46 @@ app.get('/api/ai/state', createRateLimiter('ai-state', 300, 60_000), async (req,
     res.status(500).json({ error: 'Unable to load demo account state.' });
   }
 });
+
+function sanitizeHydratedPendingOrder(raw: unknown): PendingAiOrderServer | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const symbol = typeof o.symbol === 'string' ? o.symbol.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9.\-]{1,16}$/.test(symbol)) return null;
+  const reservedEur = Number(o.reservedEur);
+  const estimatedPriceEur = Number(o.estimatedPriceEur);
+  if (
+    !Number.isFinite(reservedEur) || reservedEur <= 0 || reservedEur > 10_000_000 ||
+    !Number.isFinite(estimatedPriceEur) || estimatedPriceEur <= 0 || estimatedPriceEur > 10_000
+  ) {
+    return null;
+  }
+  const out: PendingAiOrderServer = {
+    id:
+      typeof o.id === 'string' && /^[a-zA-Z0-9_\-]{1,64}$/.test(o.id)
+        ? o.id
+        : `ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    symbol,
+    name: typeof o.name === 'string' ? o.name.slice(0, 80) : symbol,
+    mode: o.mode === 'MANUAL' ? 'MANUAL' : 'AI',
+    reservedEur: roundMoney2(reservedEur),
+    estimatedPriceEur,
+    createdAtMs: Number.isFinite(Number(o.createdAtMs)) ? Number(o.createdAtMs) : Date.now(),
+  };
+  if (o.stopLossEur !== undefined && Number.isFinite(Number(o.stopLossEur)) && Number(o.stopLossEur) > 0) {
+    out.stopLossEur = Math.min(10_000, Number(o.stopLossEur));
+  }
+  if (o.target1Eur !== undefined && Number.isFinite(Number(o.target1Eur)) && Number(o.target1Eur) > 0) {
+    out.target1Eur = Math.min(10_000, Number(o.target1Eur));
+  }
+  if (o.target2Eur !== undefined && Number.isFinite(Number(o.target2Eur)) && Number(o.target2Eur) > 0) {
+    out.target2Eur = Math.min(10_000, Number(o.target2Eur));
+  }
+  if (typeof o.notes === 'string' && o.notes.trim()) {
+    out.notes = o.notes.slice(0, 200);
+  }
+  return out;
+}
 
 function sanitizeHydratedPosition(raw: unknown): ServerAiPosition | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -4323,6 +4617,12 @@ function tryHydrateAccountFromSnapshot(
   const snapUpdatedAt = Number.isFinite(Number(snap.stateUpdatedAtMs)) ? Number(snap.stateUpdatedAtMs) : 0;
   const snapStartBal = Number(snap.startingBalanceEur);
   const snapCashBal = Number(snap.cashBalanceEur);
+  const snapPending = Array.isArray(snap.pendingOrders)
+    ? snap.pendingOrders
+        .map(sanitizeHydratedPendingOrder)
+        .filter((o): o is PendingAiOrderServer => o !== null)
+        .slice(0, 20)
+    : [];
   const snapOpen = Array.isArray(snap.openPositions)
     ? snap.openPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 20)
     : [];
@@ -4337,6 +4637,7 @@ function tryHydrateAccountFromSnapshot(
   const snapHasHistory =
     snapTotalTicks > 0 ||
     snapTradesCount > 0 ||
+    snapPending.length > 0 ||
     snapOpen.length > 0 ||
     snapClosed.length > 0 ||
     snapLogs.length > 0 ||
@@ -4398,6 +4699,7 @@ function tryHydrateAccountFromSnapshot(
     acct.stateUpdatedAtMs = snapUpdatedAt || Date.now();
     acct.lastStatusMsg =
       typeof snap.lastStatusMsg === 'string' ? snap.lastStatusMsg.slice(0, 300) : acct.lastStatusMsg;
+    acct.pendingOrders = snapPending;
     acct.openPositions = snapOpen;
     acct.closedPositions = snapClosed;
     acct.logs = snapLogs;
@@ -4577,6 +4879,8 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
     );
     const accountReturnPct = computeServerAiReturnPct(acct, quotesMap);
 
+    const buyMarketStatus = computeMarketStatus(Array.from(quotesMap.values()));
+
     // Optional manual order sizing (for the Demo Buy ticket on the exact same single account)
     if (isManualOrder && requestedSymbol) {
       const q = quotesMap.get(requestedSymbol);
@@ -4587,15 +4891,43 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
       const t212Exec = estimateT212ServerExecution(q);
       const entryPriceEur = t212Exec.buyPriceEur;
       let shares = 0;
+      let requestedEur = 0;
       if (body.shares !== undefined && Number(body.shares) > 0) {
         shares = Math.round(Number(body.shares) * 10000) / 10000;
+        requestedEur = roundMoney2(shares * entryPriceEur);
       } else if (body.amountEur !== undefined && Number(body.amountEur) > 0) {
-        shares = Math.round((Number(body.amountEur) / entryPriceEur) * 10000) / 10000;
+        requestedEur = roundMoney2(Number(body.amountEur));
+        shares = Math.round((requestedEur / entryPriceEur) * 10000) / 10000;
       }
       if (!Number.isFinite(shares) || shares <= 0) {
         res.status(400).json({ error: 'Order amount must be greater than zero.' });
         return;
       }
+      const rawStop = Number(body.stopLossEur);
+      const rawT1 = Number(body.target1Eur);
+      const rawT2 = Number(body.target2Eur);
+      const rawNote =
+        typeof body.notes === 'string'
+          ? body.notes.replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 200)
+          : '';
+
+      // If exchange is closed, queue as a Trading 212-style PENDING order until market opens!
+      if (!isQuoteRegularMarketOpen(q, buyMarketStatus)) {
+        const queued = queuePendingOrder(acct, q, 'MANUAL', requestedEur, {
+          stopLossEur: Number.isFinite(rawStop) && rawStop > 0 ? rawStop : undefined,
+          target1Eur: Number.isFinite(rawT1) && rawT1 > 0 ? rawT1 : undefined,
+          target2Eur: Number.isFinite(rawT2) && rawT2 > 0 ? rawT2 : undefined,
+          notes: rawNote || undefined,
+        });
+        if (!queued.ok) {
+          res.status(409).json({ error: queued.error });
+          return;
+        }
+        persistAiStateToDisk();
+        res.json(serializeAiState(acct));
+        return;
+      }
+
       const costEur = roundMoney2(shares * entryPriceEur);
       if (costEur > acct.cashBalanceEur + 0.01) {
         res.status(409).json({
@@ -4603,13 +4935,9 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
         });
         return;
       }
-      const rawStop = Number(body.stopLossEur);
-      const rawT1 = Number(body.target1Eur);
-      const rawT2 = Number(body.target2Eur);
       const stopLossEur = Number.isFinite(rawStop) && rawStop > 0 ? roundPrice(rawStop) : roundPrice(entryPriceEur * 0.94);
       const target1Eur = Number.isFinite(rawT1) && rawT1 > 0 ? roundPrice(rawT1) : roundPrice(entryPriceEur * 1.1);
       const target2Eur = Number.isFinite(rawT2) && rawT2 > 0 ? roundPrice(rawT2) : roundPrice(entryPriceEur * 1.2);
-      const rawNote = typeof body.notes === 'string' ? body.notes.replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 200) : '';
       const now = Date.now();
       const pos: ServerAiPosition = {
         id: `man_${now}_${crypto.randomBytes(4).toString('hex')}`,
@@ -4644,7 +4972,22 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
       return;
     }
 
-    const buyMarketStatus = computeMarketStatus(Array.from(quotesMap.values()));
+    const computeAiOrderEur = (): number => {
+      let openVal = 0;
+      for (const p of acct.openPositions) {
+        const heldQ = quotesMap.get(p.symbol) ?? quoteCache.get(p.symbol)?.quote;
+        const liveP = heldQ && heldQ.priceEur > 0 ? estimateT212ServerExecution(heldQ).sellPriceEur : p.entryPriceEur;
+        openVal += p.shares * liveP;
+      }
+      const equityEur = Math.max(
+        acct.startingBalanceEur,
+        acct.cashBalanceEur + sumReservedEur(acct) + openVal
+      );
+      const desiredEur = roundMoney2(equityEur * getEffectiveAllocationPct(acct));
+      const minTradeEur = acct.cashBalanceEur >= 5 ? 5 : acct.cashBalanceEur;
+      return Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
+    };
+
     let candidate: ServerAiScoredPick | undefined;
     if (requestedSymbol) {
       const q = quotesMap.get(requestedSymbol);
@@ -4652,31 +4995,57 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
         res.status(404).json({ error: `Live quote for ${requestedSymbol} not found.` });
         return;
       }
-      if (!isQuoteRegularMarketOpen(q, buyMarketStatus)) {
-        res.status(409).json({
-          error: `Market is closed for ${requestedSymbol} (${buyMarketStatus.label}). AI only buys while the market is open.`,
-        });
-        return;
-      }
       if (acct.openPositions.some((p) => p.symbol === requestedSymbol)) {
         res.status(409).json({ error: `You already hold ${requestedSymbol} in your demo account.` });
         return;
       }
-      candidate = scoreQuoteForServerAi(q, acct.strategy, accountReturnPct);
-    } else {
-      if (!buyMarketStatus.anyRegularOpen) {
-        res.status(409).json({
-          error: `${buyMarketStatus.label} — AI only buys while the market is open. ${buyMarketStatus.nextOpenText}`,
-        });
+      if ((acct.pendingOrders ?? []).some((o) => o.symbol === requestedSymbol)) {
+        res.status(409).json({ error: `${requestedSymbol} is already queued and waiting for market open.` });
         return;
       }
-      const held = new Set(acct.openPositions.map((p) => p.symbol));
+      // If market is closed, save AI buy as a PENDING order until the exchange opens!
+      if (!isQuoteRegularMarketOpen(q, buyMarketStatus)) {
+        const queued = queuePendingOrder(acct, q, 'AI', computeAiOrderEur());
+        if (!queued.ok) {
+          res.status(409).json({ error: queued.error });
+          return;
+        }
+        persistAiStateToDisk();
+        res.json(serializeAiState(acct));
+        return;
+      }
+      candidate = scoreQuoteForServerAi(q, acct.strategy, accountReturnPct);
+    } else {
+      const heldOrQueued = new Set([
+        ...acct.openPositions.map((p) => p.symbol),
+        ...(acct.pendingOrders ?? []).map((o) => o.symbol),
+      ]);
+      if (!buyMarketStatus.anyRegularOpen) {
+        // Queue top non-bearish pick for the next market open
+        const nextOpenPick = Array.from(quotesMap.values())
+          .filter((q) => q.priceEur > 0.05 && q.priceEur <= 20 && !heldOrQueued.has(q.symbol))
+          .map((q) => scoreQuoteForServerAi(q, acct.strategy, accountReturnPct))
+          .sort((a, b) => b.score - a.score)
+          .find((p) => p.side !== 'AVOID');
+        if (!nextOpenPick) {
+          res.status(409).json({ error: 'No non-bearish stock available to queue right now.' });
+          return;
+        }
+        const queued = queuePendingOrder(acct, nextOpenPick.quote, 'AI', computeAiOrderEur());
+        if (!queued.ok) {
+          res.status(409).json({ error: queued.error });
+          return;
+        }
+        persistAiStateToDisk();
+        res.json(serializeAiState(acct));
+        return;
+      }
       candidate = Array.from(quotesMap.values())
         .filter(
           (q) =>
             q.priceEur > 0.05 &&
             q.priceEur <= 20 &&
-            !held.has(q.symbol) &&
+            !heldOrQueued.has(q.symbol) &&
             isQuoteRegularMarketOpen(q, buyMarketStatus)
         )
         .map((q) => scoreQuoteForServerAi(q, acct.strategy, accountReturnPct))
@@ -4697,6 +5066,44 @@ app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res
   } catch (err) {
     console.error('AI buy error:', err);
     res.status(500).json({ error: 'Unable to execute buy.' });
+  }
+});
+
+app.post('/api/ai/cancel-order', createRateLimiter('ai-cancel', 60, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const body = parseJsonBody(req.body);
+    const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(orderId)) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
+    const acct = getOrCreateSingleAccount(ownerId);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
+    const ord = (acct.pendingOrders ?? []).find((o) => o.id === orderId);
+    if (!ord) {
+      res.status(404).json({ error: 'Pending order not found.' });
+      return;
+    }
+    acct.pendingOrders = (acct.pendingOrders ?? []).filter((o) => o.id !== orderId);
+    acct.cashBalanceEur = roundMoney2(acct.cashBalanceEur + ord.reservedEur);
+    acct.stateUpdatedAtMs = Date.now();
+    acct.lastStatusMsg = `Cancelled queued ${ord.symbol} order — refunded €${ord.reservedEur.toFixed(2)}.`;
+    pushServerAiLog(acct, {
+      action: 'INFO',
+      symbol: ord.symbol,
+      priceEur: ord.estimatedPriceEur,
+      amountEur: ord.reservedEur,
+      reason: `Cancelled queued ${ord.mode === 'MANUAL' ? 'demo' : 'AI'} buy (cash refunded)`,
+    });
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI cancel order error:', err);
+    res.status(500).json({ error: 'Unable to cancel pending order.' });
   }
 });
 
@@ -4778,6 +5185,7 @@ app.post('/api/ai/reset', createRateLimiter('ai-reset', 30, 60_000), async (req,
       acct.lossesCount = 0;
       acct.totalTicks = 0;
       acct.lastBuyAtMs = 0;
+      acct.pendingOrders = [];
       acct.openPositions = [];
       acct.closedPositions = [];
       acct.logs = [];

@@ -127,7 +127,7 @@ service cloud.firestore {
           'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
           'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
           'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions', 'closedPositions',
-          'logs', 'createdAt', 'updatedAt'
+          'pendingOrders', 'logs', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
@@ -150,6 +150,7 @@ service cloud.firestore {
         && (data.openPositions.size() == 0 || data.openPositions[0] is map)
         && data.closedPositions is list && data.closedPositions.size() <= 50
         && (data.closedPositions.size() == 0 || data.closedPositions[0] is map)
+        && (!('pendingOrders' in data) || (data.pendingOrders is list && data.pendingOrders.size() <= 20 && (data.pendingOrders.size() == 0 || data.pendingOrders[0] is map)))
         && data.logs is list && data.logs.size() <= 30
         && (data.logs.size() == 0 || data.logs[0] is map)
         && data.createdAt is timestamp
@@ -212,7 +213,7 @@ service cloud.firestore {
           'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
           'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
           'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions',
-          'closedPositions', 'logs', 'updatedAt'
+          'closedPositions', 'pendingOrders', 'logs', 'updatedAt'
         ]);
     }
 

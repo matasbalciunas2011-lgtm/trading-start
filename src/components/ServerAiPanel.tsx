@@ -30,6 +30,7 @@ interface ServerAiPanelProps {
     notes?: string;
   }) => Promise<void>;
   onClosePosition: (positionId: string) => void;
+  onCancelOrder: (orderId: string) => void | Promise<unknown>;
   onResetBalance: (balanceEur: number, resetHistory: boolean) => Promise<void>;
   onSelectSymbol: (symbol: string) => void;
   onDismissError: () => void;
@@ -52,6 +53,7 @@ export function ServerAiPanel({
   onBuyTopPick,
   onManualBuy,
   onClosePosition,
+  onCancelOrder,
   onResetBalance,
   onSelectSymbol,
   onDismissError,
@@ -98,13 +100,32 @@ export function ServerAiPanel({
   const effectiveMarketStatus = marketStatus ?? aiState?.marketStatus ?? null;
   const isMarketClosed = Boolean(effectiveMarketStatus && !effectiveMarketStatus.anyRegularOpen);
   const enabled = Boolean(aiState?.enabled);
+  const pendingOrders = aiState?.pendingOrders ?? [];
   const openPositions = aiState?.openPositions ?? [];
   const closedPositions = aiState?.closedPositions ?? [];
   const logs = aiState?.logs ?? [];
 
+  const isFormSymbolClosed = (() => {
+    const sym = newSymbol.trim().toUpperCase();
+    const q = sym ? quotesMap.get(sym) : undefined;
+    if (q) {
+      if (q.marketState === 'REGULAR') return false;
+      if (q.marketState === 'CLOSED' || q.marketState === 'PRE' || q.marketState === 'POST') return true;
+      if (!effectiveMarketStatus) return false;
+      if (q.symbol.endsWith('.L')) return effectiveMarketStatus.ukState !== 'REGULAR';
+      if (q.region === 'EU') return effectiveMarketStatus.euState !== 'REGULAR';
+      return effectiveMarketStatus.usState !== 'REGULAR';
+    }
+    return isMarketClosed;
+  })();
+
   const metrics = useMemo(() => {
     const start = aiState?.startingBalanceEur ?? 100;
     const cash = aiState?.cashBalanceEur ?? start;
+    let reservedEur = 0;
+    for (const o of pendingOrders) {
+      reservedEur += o.reservedEur;
+    }
     let openVal = 0;
     let openPnl = 0;
     let invested = 0;
@@ -115,7 +136,7 @@ export function ServerAiPanel({
       openVal += p.shares * live;
       openPnl += p.shares * (live - p.entryPriceEur);
     }
-    const equity = cash + openVal;
+    const equity = cash + reservedEur + openVal;
     const totalReturnEur = equity - start;
     const totalReturnPct = start > 0 ? (totalReturnEur / start) * 100 : 0;
     const wins = aiState?.winsCount ?? 0;
@@ -125,6 +146,7 @@ export function ServerAiPanel({
     return {
       start,
       cash,
+      reservedEur,
       invested,
       openVal,
       openPnl,
@@ -136,7 +158,7 @@ export function ServerAiPanel({
       totalClosed,
       winRate,
     };
-  }, [aiState, openPositions, quotesMap]);
+  }, [aiState, pendingOrders, openPositions, quotesMap]);
 
   const combinedRows: ServerAiPosition[] = useMemo(() => {
     if (tradeFilter === 'open') return openPositions.slice(0, 20);
@@ -350,16 +372,16 @@ export function ServerAiPanel({
           <button
             type="button"
             onClick={onBuyTopPick}
-            disabled={aiBusy || isMarketClosed}
+            disabled={aiBusy}
             title={
               isMarketClosed
-                ? 'Market is closed — AI only buys live open-market stocks'
+                ? 'Queue top pick — saves order and buys at live Trading 212 price when market opens'
                 : 'Buy top open-market AI pick (5%+ target)'
             }
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:border-zinc-500 disabled:opacity-50"
           >
             <Play className="h-3 w-3" />
-            <span>{aiBusy ? 'Working...' : isMarketClosed ? 'Market Closed' : 'Buy Top Pick'}</span>
+            <span>{aiBusy ? 'Working...' : isMarketClosed ? 'Queue Top Pick' : 'Buy Top Pick'}</span>
           </button>
 
           <button
@@ -582,10 +604,15 @@ export function ServerAiPanel({
                 disabled={aiBusy}
                 className="w-full rounded bg-white px-3 py-1.5 font-semibold text-black hover:bg-zinc-200 disabled:opacity-50"
               >
-                {aiBusy ? 'Buying...' : 'Buy Live'}
+                {aiBusy ? 'Saving...' : isFormSymbolClosed ? 'Queue Buy' : 'Buy Live'}
               </button>
             </div>
           </div>
+          {isFormSymbolClosed && (
+            <p className="text-[11px] text-amber-300">
+              Market is closed — this order will be saved as PENDING (cash reserved) and buy automatically at live Trading 212 price when the market opens.
+            </p>
+          )}
           {(() => {
             const q = quotesMap.get(newSymbol.trim());
             if (!q || q.priceEur <= 0) return null;
@@ -613,6 +640,9 @@ export function ServerAiPanel({
           </div>
           <div className="font-mono text-[11px] text-zinc-400">
             Free cash: {formatEur(metrics.cash)}
+            {metrics.reservedEur > 0 && (
+              <span className="text-amber-300"> · Reserved: {formatEur(metrics.reservedEur)}</span>
+            )}
           </div>
         </div>
         <div className="rounded-md border border-zinc-800 bg-[#09090B] p-3">
@@ -688,7 +718,8 @@ export function ServerAiPanel({
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] font-medium text-zinc-400">
-            Trades ({openPositions.length}/{maxOpenPositions} open · {closedPositions.length} closed)
+            Trades ({openPositions.length}/{maxOpenPositions} open
+            {pendingOrders.length > 0 ? ` · ${pendingOrders.length} pending` : ''} · {closedPositions.length} closed)
           </div>
           <div className="inline-flex rounded-md border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
             <button
@@ -698,7 +729,7 @@ export function ServerAiPanel({
                 tradeFilter === 'all' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
               }`}
             >
-              All ({openPositions.length + closedPositions.length})
+              All ({pendingOrders.length + openPositions.length + closedPositions.length})
             </button>
             <button
               type="button"
@@ -707,7 +738,7 @@ export function ServerAiPanel({
                 tradeFilter === 'open' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Open ({openPositions.length})
+              Open ({openPositions.length + pendingOrders.length})
             </button>
             <button
               type="button"
@@ -720,16 +751,16 @@ export function ServerAiPanel({
             </button>
           </div>
         </div>
-        {combinedRows.length === 0 ? (
+        {(tradeFilter !== 'closed' ? pendingOrders.length : 0) + combinedRows.length === 0 ? (
           <div className="rounded-md border border-zinc-800/80 bg-[#09090B] px-3 py-2.5 text-xs text-zinc-500">
             {tradeFilter === 'closed'
               ? 'No closed trades yet. When the AI or you sell a stock, it will appear here with the exact € and % result.'
               : tradeFilter === 'open'
-              ? 'No open trades right now.'
+              ? 'No open or pending trades right now.'
               : (
                 <>
                   No trades yet. Press <span className="text-zinc-200 font-medium">Start AI</span> to auto-trade this demo account, or click{' '}
-                  <span className="text-zinc-200 font-medium">Demo Buy</span> / <span className="text-zinc-200 font-medium">Buy Top Pick</span>.
+                  <span className="text-zinc-200 font-medium">Demo Buy</span> / <span className="text-zinc-200 font-medium">{isMarketClosed ? 'Queue Top Pick' : 'Buy Top Pick'}</span>.
                 </>
               )}
           </div>
@@ -756,6 +787,55 @@ export function ServerAiPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
+                {tradeFilter !== 'closed' &&
+                  pendingOrders.map((ord) => (
+                    <tr key={ord.id} className="bg-amber-500/[0.04] hover:bg-amber-500/[0.08]">
+                      <td className="py-2 pl-3 pr-2">
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
+                          PENDING
+                        </span>
+                      </td>
+                      <td className="py-2 px-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                            ord.mode === 'MANUAL' ? 'bg-zinc-800 text-zinc-300' : 'bg-sky-500/15 text-sky-300'
+                          }`}
+                        >
+                          {ord.mode}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSymbol(ord.symbol)}
+                          className="font-bold text-white hover:underline"
+                        >
+                          {ord.symbol}
+                        </button>
+                      </td>
+                      <td className="py-2 px-2 text-right text-amber-200/90" title="Estimated Trading 212 buy price (final fill uses live open price)">
+                        ~{formatEur(ord.estimatedPriceEur)}
+                      </td>
+                      <td className="py-2 px-2 text-right text-zinc-500">—</td>
+                      <td className="py-2 px-2 text-right text-amber-200">{formatEur(ord.reservedEur)}</td>
+                      <td className="py-2 px-2 text-right text-zinc-500">—</td>
+                      <td className="py-2 px-2 text-right text-zinc-500">—</td>
+                      <td className="py-2 px-2 font-sans text-amber-200/80 whitespace-nowrap">
+                        Buys at market open
+                      </td>
+                      <td className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => void onCancelOrder(ord.id)}
+                          disabled={aiBusy}
+                          title="Cancel queued order and refund reserved cash"
+                          className="rounded border border-amber-500/40 px-2 py-0.5 text-[10px] font-sans text-amber-200 hover:border-amber-400 hover:text-white disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                 {combinedRows.map((pos) => {
                   const isManual = pos.notes?.startsWith('MANUAL:');
                   const openQuote = pos.status === 'open' ? quotesMap.get(pos.symbol) : undefined;

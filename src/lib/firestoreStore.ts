@@ -20,6 +20,7 @@ import type {
   AlertCondition,
   AlertRuleRecord,
   DemoAccountRecord,
+  PendingAiOrder,
   PositionRecord,
   ServerAiLogEntry,
   ServerAiPosition,
@@ -622,6 +623,31 @@ function cleanAiLogForFirestore(l: ServerAiLogEntry): Record<string, unknown> {
   return out;
 }
 
+function cleanPendingOrderForFirestore(o: PendingAiOrder): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: String(o.id).slice(0, 64),
+    symbol: String(o.symbol || '').toUpperCase().slice(0, 16),
+    name: String(o.name || o.symbol || '').slice(0, 80),
+    mode: o.mode === 'MANUAL' ? 'MANUAL' : 'AI',
+    reservedEur: Math.max(0.01, Math.min(10_000_000, roundMoney(Number(o.reservedEur) || 0))),
+    estimatedPriceEur: Math.max(0.0001, Math.min(10_000, Number(o.estimatedPriceEur) || 0.01)),
+    createdAtMs: Number(o.createdAtMs) || Date.now(),
+  };
+  if (o.stopLossEur !== undefined && Number.isFinite(Number(o.stopLossEur)) && Number(o.stopLossEur) > 0) {
+    out.stopLossEur = Number(o.stopLossEur);
+  }
+  if (o.target1Eur !== undefined && Number.isFinite(Number(o.target1Eur)) && Number(o.target1Eur) > 0) {
+    out.target1Eur = Number(o.target1Eur);
+  }
+  if (o.target2Eur !== undefined && Number.isFinite(Number(o.target2Eur)) && Number(o.target2Eur) > 0) {
+    out.target2Eur = Number(o.target2Eur);
+  }
+  if (typeof o.notes === 'string' && o.notes.length > 0) {
+    out.notes = o.notes.slice(0, 200);
+  }
+  return out;
+}
+
 export async function loadAiStateFromFirestore(
   uid: string
 ): Promise<{ ok: boolean; state: Partial<ServerAiState> | null }> {
@@ -656,6 +682,7 @@ export async function loadAiStateFromFirestore(
         lastStatusMsg: typeof data.lastStatusMsg === 'string' ? data.lastStatusMsg : null,
         openPositions: Array.isArray(data.openPositions) ? (data.openPositions as ServerAiPosition[]) : [],
         closedPositions: Array.isArray(data.closedPositions) ? (data.closedPositions as ServerAiPosition[]) : [],
+        pendingOrders: Array.isArray(data.pendingOrders) ? (data.pendingOrders as PendingAiOrder[]) : [],
         logs: Array.isArray(data.logs) ? (data.logs as ServerAiLogEntry[]) : [],
       },
     };
@@ -686,6 +713,7 @@ export async function saveAiStateToFirestore(uid: string, state: ServerAiState):
         stateUpdatedAtMs: Math.max(0, Number(state.stateUpdatedAtMs) || Date.now()),
         openPositions: (state.openPositions ?? []).slice(0, 20).map(cleanAiPositionForFirestore),
         closedPositions: (state.closedPositions ?? []).slice(0, 50).map(cleanAiPositionForFirestore),
+        pendingOrders: (state.pendingOrders ?? []).slice(0, 20).map(cleanPendingOrderForFirestore),
         logs: (state.logs ?? []).slice(0, 30).map(cleanAiLogForFirestore),
         updatedAt: serverTimestamp(),
       };

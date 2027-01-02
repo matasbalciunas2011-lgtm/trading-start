@@ -4,13 +4,14 @@ import { formatEur, formatSignedEur } from '../lib/indicators';
 import { AI_STRATEGY_CONFIG, type AiPick, type AiStrategy } from '../lib/autoTrader';
 import { getT212SellPriceEur } from '../lib/t212Pricing';
 import { MiniLiveChart } from './MiniLiveChart';
-import type { PositionRecord, ServerAiState, StockQuote } from '../types';
+import type { MarketSessionSummary, PositionRecord, ServerAiState, StockQuote } from '../types';
 
 interface PortfolioViewProps {
   serverAiNode?: React.ReactNode;
   serverAiState: ServerAiState | null;
   quotes: StockQuote[];
   quotesMap: Map<string, StockQuote>;
+  marketStatus?: MarketSessionSummary | null;
   isSignedIn: boolean;
   emailVerified: boolean;
   aiStrategy: AiStrategy;
@@ -18,7 +19,8 @@ interface PortfolioViewProps {
   topAiPicks: AiPick[];
   onExecuteAiBuy: (pick: AiPick) => Promise<boolean>;
   onManualBuySymbol: (quote: StockQuote, amountEur: number) => Promise<void>;
-  onCloseServerPosition: (positionId: string) => void;
+  onCloseServerPosition: (positionId: string) => void | Promise<unknown>;
+  onCancelOrder: (orderId: string) => void | Promise<unknown>;
   onOpenAuth: (mode?: 'signin' | 'signup') => void;
   onResendVerification: () => Promise<void>;
   onCheckVerification: () => Promise<void>;
@@ -30,6 +32,7 @@ export function PortfolioView({
   serverAiState,
   quotes,
   quotesMap,
+  marketStatus = null,
   isSignedIn,
   emailVerified,
   aiStrategy,
@@ -38,6 +41,7 @@ export function PortfolioView({
   onExecuteAiBuy,
   onManualBuySymbol,
   onCloseServerPosition,
+  onCancelOrder,
   onOpenAuth,
   onResendVerification,
   onCheckVerification,
@@ -51,22 +55,45 @@ export function PortfolioView({
   const aiStrategyCfg = AI_STRATEGY_CONFIG[aiStrategy];
   const maxOpenPositions = Math.max(1, Math.min(10, Math.round(serverAiState?.maxOpenPositions ?? 10)));
   const perTradeAllocationPct = 1 / maxOpenPositions;
+  const pendingOrders = serverAiState?.pendingOrders ?? [];
   const openServerPositions = serverAiState?.openPositions ?? [];
+  const effectiveMarketStatus = marketStatus ?? serverAiState?.marketStatus ?? null;
+  const allMarketsClosed = Boolean(effectiveMarketStatus && !effectiveMarketStatus.anyRegularOpen);
+
+  const isStockClosed = (q: StockQuote | null | undefined, symbol?: string): boolean => {
+    if (q) {
+      if (q.marketState === 'REGULAR') return false;
+      if (q.marketState === 'CLOSED' || q.marketState === 'PRE' || q.marketState === 'POST') return true;
+      if (!effectiveMarketStatus) return false;
+      if (q.symbol.endsWith('.L')) return effectiveMarketStatus.ukState !== 'REGULAR';
+      if (q.region === 'EU') return effectiveMarketStatus.euState !== 'REGULAR';
+      return effectiveMarketStatus.usState !== 'REGULAR';
+    }
+    if (!effectiveMarketStatus) return false;
+    const sym = (symbol || '').toUpperCase();
+    if (sym.endsWith('.L')) return effectiveMarketStatus.ukState !== 'REGULAR';
+    if (sym.includes('.')) return effectiveMarketStatus.euState !== 'REGULAR';
+    return effectiveMarketStatus.usState !== 'REGULAR';
+  };
 
   const stats = useMemo(() => {
     const start = serverAiState?.startingBalanceEur ?? 100;
     const cash = serverAiState?.cashBalanceEur ?? start;
+    let reservedEur = 0;
+    for (const o of pendingOrders) {
+      reservedEur += o.reservedEur;
+    }
     let openVal = 0;
     for (const p of openServerPositions) {
       const q = quotesMap.get(p.symbol);
       const live = q && q.priceEur > 0 ? getT212SellPriceEur(q) : p.entryPriceEur;
       openVal += p.shares * live;
     }
-    const equity = cash + openVal;
+    const equity = cash + reservedEur + openVal;
     const totalReturnEur = equity - start;
     const totalReturnPct = start > 0 ? (totalReturnEur / start) * 100 : 0;
-    return { start, cash, equity, totalReturnEur, totalReturnPct };
-  }, [serverAiState, openServerPositions, quotesMap]);
+    return { start, cash, reservedEur, equity, totalReturnEur, totalReturnPct };
+  }, [serverAiState, pendingOrders, openServerPositions, quotesMap]);
 
   const toChartPosition = (p: (typeof openServerPositions)[number]): PositionRecord => ({
     id: p.id,
@@ -280,47 +307,103 @@ export function PortfolioView({
                     Open Positions — Live Candles, Entry &amp; Stop/Goal Lines
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {openServerPositions.map((pos) => (
-                      <MiniLiveChart
-                        key={pos.id}
-                        symbol={pos.symbol}
-                        liveQuote={quotesMap.get(pos.symbol) ?? null}
-                        position={toChartPosition(pos)}
-                        badge={pos.notes?.startsWith('MANUAL:') ? 'MANUAL' : 'AI HOLDING'}
-                        badgeTone="ai"
-                        actionLabel="Sell Now"
-                        onAction={() => onCloseServerPosition(pos.id)}
-                        onOpenFullChart={onSelectSymbol}
-                      />
-                    ))}
+                    {openServerPositions.map((pos) => {
+                      const posQuote = quotesMap.get(pos.symbol) ?? null;
+                      const isManualPos = Boolean(pos.notes?.startsWith('MANUAL:'));
+                      const closed = isStockClosed(posQuote, pos.symbol);
+                      const sellDisabled = aiBusy || (!isManualPos && closed);
+                      return (
+                        <MiniLiveChart
+                          key={pos.id}
+                          symbol={pos.symbol}
+                          liveQuote={posQuote}
+                          position={toChartPosition(pos)}
+                          badge={isManualPos ? 'MANUAL' : 'AI HOLDING'}
+                          badgeTone="ai"
+                          isMarketClosed={closed}
+                          actionLabel={!isManualPos && closed ? 'Market Closed' : 'Sell Now'}
+                          actionDisabled={sellDisabled}
+                          actionTitle={
+                            !isManualPos && closed
+                              ? 'Market is closed — AI positions cannot be sold until open'
+                              : undefined
+                          }
+                          onAction={() => onCloseServerPosition(pos.id)}
+                          onOpenFullChart={onSelectSymbol}
+                        />
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
               <div className="space-y-2">
                 <div className="text-[11px] font-medium text-zinc-400">
-                  Top Stocks Watched Right Now (Live 5m Charts)
+                  {allMarketsClosed
+                    ? 'Top Stocks Watched for Next Open (Last 5m Charts)'
+                    : 'Top Stocks Watched Right Now (Live 5m Charts)'}
                 </div>
                 {topAiPicks.length === 0 ? (
-                  <div className="text-xs text-zinc-500 py-3">Loading live market charts...</div>
+                  <div className="text-xs text-zinc-500 py-3">Loading market charts...</div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {topAiPicks.map((pick) => {
                       const heldPos = openServerPositions.find((p) => p.symbol === pick.quote.symbol) ?? null;
+                      const pendingOrd = pendingOrders.find((o) => o.symbol === pick.quote.symbol) ?? null;
                       const buyAmt = calcBuyAmount(perTradeAllocationPct);
+                      const closed = isStockClosed(pick.quote, pick.quote.symbol);
+                      const disabled = pendingOrd
+                        ? aiBusy
+                        : Boolean(heldPos) || aiBusy || stats.cash < 2;
                       return (
                         <MiniLiveChart
                           key={pick.quote.symbol}
                           symbol={pick.quote.symbol}
                           liveQuote={pick.quote}
                           position={heldPos ? toChartPosition(heldPos) : null}
-                          badge={heldPos ? 'HELD' : pick.side}
-                          badgeTone={heldPos ? 'ai' : pick.side === 'BUY' ? 'buy' : pick.side === 'AVOID' ? 'avoid' : 'hold'}
+                          badge={heldPos ? 'HELD' : pendingOrd ? 'PENDING' : closed ? 'CLOSED' : pick.side}
+                          badgeTone={
+                            heldPos
+                              ? 'ai'
+                              : pendingOrd || closed
+                              ? 'hold'
+                              : pick.side === 'BUY'
+                              ? 'buy'
+                              : pick.side === 'AVOID'
+                              ? 'avoid'
+                              : 'hold'
+                          }
                           score={pick.score}
-                          reason={pick.reasons.join(' · ')}
-                          actionLabel={heldPos ? 'Already Held' : `Buy ~${formatEur(buyAmt)}`}
-                          actionDisabled={Boolean(heldPos) || aiBusy || stats.cash < 2}
-                          onAction={() => void onExecuteAiBuy(pick)}
+                          reason={
+                            pendingOrd
+                              ? `Queued ${formatEur(pendingOrd.reservedEur)} · buys automatically at market open`
+                              : pick.reasons.join(' · ')
+                          }
+                          isMarketClosed={closed}
+                          actionLabel={
+                            heldPos
+                              ? 'Already Held'
+                              : pendingOrd
+                              ? `Queued (${formatEur(pendingOrd.reservedEur)}) · Cancel`
+                              : stats.cash < 2
+                              ? 'No Free Cash'
+                              : closed
+                              ? `Queue ~${formatEur(buyAmt)}`
+                              : `Buy ~${formatEur(buyAmt)}`
+                          }
+                          actionDisabled={disabled}
+                          actionTitle={
+                            pendingOrd
+                              ? 'Cancel queued order and refund reserved cash immediately'
+                              : stats.cash < 2
+                              ? 'Not enough free cash available'
+                              : closed
+                              ? 'Saves order and buys at live Trading 212 price when market opens'
+                              : undefined
+                          }
+                          onAction={() =>
+                            pendingOrd ? onCancelOrder(pendingOrd.id) : onExecuteAiBuy(pick)
+                          }
                           onOpenFullChart={onSelectSymbol}
                         />
                       );
@@ -334,19 +417,60 @@ export function PortfolioView({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredAllQuotes.slice(0, allChartsLimit).map((q) => {
                   const heldPos = openServerPositions.find((p) => p.symbol === q.symbol) ?? null;
+                  const pendingOrd = pendingOrders.find((o) => o.symbol === q.symbol) ?? null;
                   const buyAmt = calcBuyAmount(perTradeAllocationPct);
+                  const closed = isStockClosed(q, q.symbol);
+                  const disabled = pendingOrd
+                    ? aiBusy
+                    : Boolean(heldPos) || aiBusy || stats.cash < 2;
                   return (
                     <MiniLiveChart
                       key={q.symbol}
                       symbol={q.symbol}
                       liveQuote={q}
                       position={heldPos ? toChartPosition(heldPos) : null}
-                      badge={heldPos ? (heldPos.notes?.startsWith('MANUAL:') ? 'HELD' : 'AI') : q.region}
+                      badge={
+                        heldPos
+                          ? heldPos.notes?.startsWith('MANUAL:')
+                            ? 'HELD'
+                            : 'AI'
+                          : pendingOrd
+                          ? 'PENDING'
+                          : closed
+                          ? 'CLOSED'
+                          : q.region
+                      }
                       badgeTone={heldPos ? 'ai' : 'hold'}
-                      reason={q.driverLabel || q.sector}
-                      actionLabel={heldPos ? 'Already Held' : `Buy ~${formatEur(buyAmt)}`}
-                      actionDisabled={Boolean(heldPos) || aiBusy || stats.cash < 2}
-                      onAction={() => void onManualBuySymbol(q, buyAmt)}
+                      reason={
+                        pendingOrd
+                          ? `Queued ${formatEur(pendingOrd.reservedEur)} · buys automatically at market open`
+                          : q.driverLabel || q.sector
+                      }
+                      isMarketClosed={closed}
+                      actionLabel={
+                        heldPos
+                          ? 'Already Held'
+                          : pendingOrd
+                          ? `Queued (${formatEur(pendingOrd.reservedEur)}) · Cancel`
+                          : stats.cash < 2
+                          ? 'No Free Cash'
+                          : closed
+                          ? `Queue ~${formatEur(buyAmt)}`
+                          : `Buy ~${formatEur(buyAmt)}`
+                      }
+                      actionDisabled={disabled}
+                      actionTitle={
+                        pendingOrd
+                          ? 'Cancel queued order and refund reserved cash immediately'
+                          : stats.cash < 2
+                          ? 'Not enough free cash available'
+                          : closed
+                          ? 'Saves order and buys at live Trading 212 price when market opens'
+                          : undefined
+                      }
+                      onAction={() =>
+                        pendingOrd ? onCancelOrder(pendingOrd.id) : onManualBuySymbol(q, buyAmt)
+                      }
                       onOpenFullChart={onSelectSymbol}
                     />
                   );

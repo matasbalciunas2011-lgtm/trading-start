@@ -263,6 +263,20 @@ export interface NewsFeedStatus {
   macroScore?: number;
 }
 
+export interface PendingAiOrder {
+  id: string;
+  symbol: string;
+  name: string;
+  mode: 'AI' | 'MANUAL';
+  reservedEur: number;
+  estimatedPriceEur: number;
+  stopLossEur?: number;
+  target1Eur?: number;
+  target2Eur?: number;
+  notes?: string;
+  createdAtMs: number;
+}
+
 export interface ServerAiState {
   scope: 'user';
   enabled: boolean;
@@ -282,6 +296,7 @@ export interface ServerAiState {
   lastStatusMsg: string | null;
   openPositions: ServerAiPosition[];
   closedPositions: ServerAiPosition[];
+  pendingOrders?: PendingAiOrder[];
   logs: ServerAiLogEntry[];
   serverContinuousLoop: boolean;
   activeBackgroundCount: number;

@@ -478,6 +478,7 @@ function BaltTradingApp() {
     return (
       (st.totalTicks ?? 0) > 0 ||
       (st.tradesCount ?? 0) > 0 ||
+      (st.pendingOrders?.length ?? 0) > 0 ||
       (st.openPositions?.length ?? 0) > 0 ||
       (st.closedPositions?.length ?? 0) > 0 ||
       (st.logs?.length ?? 0) > 0 ||
@@ -678,13 +679,17 @@ function BaltTradingApp() {
   const accountReturnPct = useMemo(() => {
     const start = serverAiState?.startingBalanceEur ?? 100;
     const cash = serverAiState?.cashBalanceEur ?? start;
+    let reservedEur = 0;
+    for (const o of serverAiState?.pendingOrders ?? []) {
+      reservedEur += o.reservedEur;
+    }
     let openVal = 0;
     for (const p of serverAiState?.openPositions ?? []) {
       const q = quotesMap.get(p.symbol);
       const live = q && q.priceEur > 0 ? getT212SellPriceEur(q) : p.entryPriceEur;
       openVal += p.shares * live;
     }
-    return start > 0 ? ((cash + openVal - start) / start) * 100 : 0;
+    return start > 0 ? ((cash + reservedEur + openVal - start) / start) * 100 : 0;
   }, [serverAiState, quotesMap]);
   const topAiPicks = useMemo(
     () => rankTopAiPicks(quotes, aiStrategy, 20, 6, accountReturnPct),
@@ -709,6 +714,7 @@ function BaltTradingApp() {
         data.winsCount,
         data.lossesCount,
         data.stoppedAtMs ?? 0,
+        (data.pendingOrders ?? []).map((o) => `${o.id}:${o.reservedEur}`).join(','),
         data.openPositions.map((p) => `${p.id}:${p.shares}:${p.stopLossEur}`).join(','),
         data.closedPositions.length,
         data.logs[0]?.id ?? '',
@@ -983,8 +989,15 @@ function BaltTradingApp() {
   );
 
   const handleServerAiClose = useCallback(
-    (positionId: string) => {
-      void postServerAiAction('/api/ai/close', { positionId }).catch(() => {});
+    async (positionId: string) => {
+      await postServerAiAction('/api/ai/close', { positionId });
+    },
+    [postServerAiAction]
+  );
+
+  const handleCancelPendingOrder = useCallback(
+    async (orderId: string) => {
+      await postServerAiAction('/api/ai/cancel-order', { orderId });
     },
     [postServerAiAction]
   );
@@ -998,12 +1011,8 @@ function BaltTradingApp() {
 
   const executeAiBuy = useCallback(
     async (pick: AiPick) => {
-      try {
-        await postServerAiAction('/api/ai/buy', { symbol: pick.quote.symbol });
-        return true;
-      } catch {
-        return false;
-      }
+      await postServerAiAction('/api/ai/buy', { symbol: pick.quote.symbol });
+      return true;
     },
     [postServerAiAction]
   );
@@ -1097,6 +1106,7 @@ function BaltTradingApp() {
                 onBuyTopPick={handleServerAiBuyNow}
                 onManualBuy={handleServerManualBuy}
                 onClosePosition={handleServerAiClose}
+                onCancelOrder={handleCancelPendingOrder}
                 onResetBalance={handleServerAiReset}
                 onSelectSymbol={handleSelectSymbol}
                 onDismissError={() => setAiError(null)}
@@ -1105,6 +1115,7 @@ function BaltTradingApp() {
             serverAiState={serverAiState}
             quotes={quotes}
             quotesMap={quotesMap}
+            marketStatus={marketStatus ?? serverAiState?.marketStatus ?? null}
             isSignedIn={Boolean(user)}
             emailVerified={emailVerifiedState}
             aiStrategy={aiStrategy}
@@ -1115,6 +1126,7 @@ function BaltTradingApp() {
               handleServerManualBuy({ symbol: q.symbol, amountEur: amt })
             }
             onCloseServerPosition={handleServerAiClose}
+            onCancelOrder={handleCancelPendingOrder}
             onOpenAuth={openAuth}
             onResendVerification={resendVerificationEmail}
             onCheckVerification={handleCheckVerification}

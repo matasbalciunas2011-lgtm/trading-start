@@ -316,6 +316,10 @@
           "type": "array",
           "description": "Recent closed demo positions (max 50)."
         },
+        "pendingOrders": {
+          "type": "array",
+          "description": "Queued buy orders saved until the exchange opens (max 20)."
+        },
         "logs": {
           "type": "array",
           "description": "Recent activity log entries (max 30)."

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Maximize2 } from 'lucide-react';
 import { formatEur, formatSignedEur } from '../lib/indicators';
+import { getT212SellPriceEur } from '../lib/t212Pricing';
 import { apiFetch, safeExternalUrl } from '../lib/pinAuth';
 import type { CandlePoint, PositionRecord, StockQuote } from '../types';
 
@@ -14,7 +15,9 @@ interface MiniLiveChartProps {
   reason?: string;
   actionLabel?: string;
   actionDisabled?: boolean;
-  onAction?: () => void;
+  actionTitle?: string;
+  isMarketClosed?: boolean;
+  onAction?: () => void | Promise<unknown>;
   onOpenFullChart: (symbol: string) => void;
 }
 
@@ -30,12 +33,16 @@ export function MiniLiveChart({
   reason,
   actionLabel,
   actionDisabled,
+  actionTitle,
+  isMarketClosed = false,
   onAction,
   onOpenFullChart,
 }: MiniLiveChartProps) {
   const [candles, setCandles] = useState<CandlePoint[]>(() => CHART_CACHE.get(symbol)?.candles ?? []);
   const [loading, setLoading] = useState(!CHART_CACHE.has(symbol));
   const [tickFlash, setTickFlash] = useState<'up' | 'down' | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionErr, setActionErr] = useState<string | null>(null);
   const prevPriceRef = useRef<number | null>(liveQuote?.priceEur ?? null);
 
   useEffect(() => {
@@ -106,13 +113,15 @@ export function MiniLiveChart({
 
   const pnlInfo = useMemo(() => {
     if (!position || livePrice <= 0) return null;
-    const pnlEur = position.shares * (livePrice - position.entryPriceEur);
+    const sellPrice =
+      liveQuote && liveQuote.priceEur > 0 ? getT212SellPriceEur(liveQuote) : livePrice;
+    const pnlEur = position.shares * (sellPrice - position.entryPriceEur);
     const pnlPct =
       position.entryPriceEur > 0
-        ? ((livePrice - position.entryPriceEur) / position.entryPriceEur) * 100
+        ? ((sellPrice - position.entryPriceEur) / position.entryPriceEur) * 100
         : 0;
     return { pnlEur, pnlPct };
-  }, [position, livePrice]);
+  }, [position, livePrice, liveQuote]);
 
   const chartSvg = useMemo(() => {
     if (liveCandles.length < 2) return null;
@@ -218,7 +227,7 @@ export function MiniLiveChart({
             }`}
           >
             {changePct >= 0 ? '+' : ''}
-            {changePct.toFixed(2)}% today
+            {changePct.toFixed(2)}% {isMarketClosed ? 'last close' : 'today'}
           </div>
         </div>
       </div>
@@ -383,14 +392,39 @@ export function MiniLiveChart({
       )}
 
       {actionLabel && onAction && (
-        <button
-          type="button"
-          disabled={actionDisabled}
-          onClick={onAction}
-          className="mt-auto w-full rounded border border-zinc-700 bg-zinc-900 py-1 text-[11px] font-medium text-white hover:bg-white hover:text-black disabled:opacity-40 transition-colors"
-        >
-          {actionLabel}
-        </button>
+        <div className="mt-auto space-y-1">
+          <button
+            type="button"
+            disabled={actionDisabled || actionBusy}
+            title={actionTitle}
+            onClick={async (e) => {
+              e.stopPropagation();
+              setActionErr(null);
+              try {
+                const res = onAction();
+                if (res && typeof (res as Promise<unknown>).then === 'function') {
+                  setActionBusy(true);
+                  const out = await res;
+                  if (out === false) {
+                    setActionErr('Order blocked — check cash or market status.');
+                  }
+                }
+              } catch (err) {
+                setActionErr(err instanceof Error ? err.message : 'Order failed.');
+              } finally {
+                setActionBusy(false);
+              }
+            }}
+            className="w-full rounded border border-zinc-700 bg-zinc-900 py-1 text-[11px] font-medium text-white hover:bg-white hover:text-black disabled:opacity-40 disabled:hover:bg-zinc-900 disabled:hover:text-white transition-colors"
+          >
+            {actionBusy ? 'Working...' : actionLabel}
+          </button>
+          {actionErr && (
+            <div role="alert" className="text-[10px] text-red-300 leading-tight">
+              {actionErr}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
