@@ -622,37 +622,46 @@ function cleanAiLogForFirestore(l: ServerAiLogEntry): Record<string, unknown> {
   return out;
 }
 
-export async function loadAiStateFromFirestore(uid: string): Promise<Partial<ServerAiState> | null> {
+export async function loadAiStateFromFirestore(
+  uid: string
+): Promise<{ ok: boolean; state: Partial<ServerAiState> | null }> {
   const path = `users/${uid}/ai_state/main`;
   try {
     const snap = await getDoc(doc(db, `users/${uid}/ai_state`, 'main'));
-    if (!snap.exists()) return null;
+    if (!snap.exists()) return { ok: true, state: null };
     const data = snap.data();
     return {
-      enabled: Boolean(data.enabled),
-      strategy:
-        data.strategy === 'conservative' || data.strategy === 'balanced' || data.strategy === 'aggressive'
-          ? data.strategy
-          : 'scalp5',
-      startingBalanceEur: Number(data.startingBalanceEur ?? 100),
-      cashBalanceEur: Number(data.cashBalanceEur ?? 100),
-      realizedPnlEur: Number(data.realizedPnlEur ?? 0),
-      tradesCount: Number(data.tradesCount ?? 0),
-      winsCount: Number(data.winsCount ?? 0),
-      lossesCount: Number(data.lossesCount ?? 0),
-      startedAtMs: typeof data.startedAtMs === 'number' ? data.startedAtMs : null,
-      stoppedAtMs: typeof data.stoppedAtMs === 'number' ? data.stoppedAtMs : null,
-      lastTickAtMs: typeof data.lastTickAtMs === 'number' ? data.lastTickAtMs : null,
-      totalTicks: Number(data.totalTicks ?? 0),
-      stateUpdatedAtMs: Number(data.stateUpdatedAtMs ?? 0),
-      lastStatusMsg: typeof data.lastStatusMsg === 'string' ? data.lastStatusMsg : null,
-      openPositions: Array.isArray(data.openPositions) ? (data.openPositions as ServerAiPosition[]) : [],
-      closedPositions: Array.isArray(data.closedPositions) ? (data.closedPositions as ServerAiPosition[]) : [],
-      logs: Array.isArray(data.logs) ? (data.logs as ServerAiLogEntry[]) : [],
+      ok: true,
+      state: {
+        enabled: Boolean(data.enabled),
+        strategy:
+          data.strategy === 'conservative' || data.strategy === 'balanced' || data.strategy === 'aggressive'
+            ? data.strategy
+            : 'scalp5',
+        maxOpenPositions:
+          typeof data.maxOpenPositions === 'number' && Number.isFinite(data.maxOpenPositions)
+            ? Math.max(1, Math.min(10, Math.round(data.maxOpenPositions)))
+            : 10,
+        startingBalanceEur: Number(data.startingBalanceEur ?? 100),
+        cashBalanceEur: Number(data.cashBalanceEur ?? 100),
+        realizedPnlEur: Number(data.realizedPnlEur ?? 0),
+        tradesCount: Number(data.tradesCount ?? 0),
+        winsCount: Number(data.winsCount ?? 0),
+        lossesCount: Number(data.lossesCount ?? 0),
+        startedAtMs: typeof data.startedAtMs === 'number' ? data.startedAtMs : null,
+        stoppedAtMs: typeof data.stoppedAtMs === 'number' ? data.stoppedAtMs : null,
+        lastTickAtMs: typeof data.lastTickAtMs === 'number' ? data.lastTickAtMs : null,
+        totalTicks: Number(data.totalTicks ?? 0),
+        stateUpdatedAtMs: Number(data.stateUpdatedAtMs ?? 0),
+        lastStatusMsg: typeof data.lastStatusMsg === 'string' ? data.lastStatusMsg : null,
+        openPositions: Array.isArray(data.openPositions) ? (data.openPositions as ServerAiPosition[]) : [],
+        closedPositions: Array.isArray(data.closedPositions) ? (data.closedPositions as ServerAiPosition[]) : [],
+        logs: Array.isArray(data.logs) ? (data.logs as ServerAiLogEntry[]) : [],
+      },
     };
   } catch (error) {
     console.warn(`Could not load AI state from ${path}:`, error);
-    return null;
+    return { ok: false, state: null };
   }
 }
 
@@ -666,6 +675,7 @@ export async function saveAiStateToFirestore(uid: string, state: ServerAiState):
         ownerId: uid,
         enabled: Boolean(state.enabled),
         strategy: state.strategy,
+        maxOpenPositions: Math.max(1, Math.min(10, Math.round(Number(state.maxOpenPositions) || 10))),
         startingBalanceEur: Math.max(1, Math.min(10_000_000, roundMoney(Number(state.startingBalanceEur) || 100))),
         cashBalanceEur: Math.max(0, Math.min(10_000_000, roundMoney(Number(state.cashBalanceEur) || 0))),
         realizedPnlEur: Math.max(-10_000_000, Math.min(10_000_000, roundMoney(Number(state.realizedPnlEur) || 0))),

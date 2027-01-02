@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Bot, Play, Plus, RotateCcw, Server, Square, X } from 'lucide-react';
+import { Bot, Check, Clock, Copy, Play, Plus, RefreshCw, RotateCcw, Server, Square, X } from 'lucide-react';
 import { formatEur, formatSignedEur, roundPrice } from '../lib/indicators';
 import { type AiStrategy } from '../lib/autoTrader';
-import type { ServerAiPosition, ServerAiState, StockQuote } from '../types';
+import type { MarketSessionSummary, ServerAiPosition, ServerAiState, StockQuote } from '../types';
 
 interface ServerAiPanelProps {
   aiState: ServerAiState | null;
@@ -12,9 +12,12 @@ interface ServerAiPanelProps {
   quotesCount: number;
   isSignedIn: boolean;
   userEmail?: string | null;
+  marketStatus?: MarketSessionSummary | null;
   onStartAi: () => void;
   onStopAi: () => void;
+  onRefreshAi: () => void;
   onChangeStrategy: (strategy: AiStrategy) => void;
+  onChangeMaxPositions: (count: number) => void;
   onBuyTopPick: () => void;
   onManualBuy: (order: {
     symbol: string;
@@ -39,9 +42,12 @@ export function ServerAiPanel({
   quotesCount,
   isSignedIn,
   userEmail,
+  marketStatus = null,
   onStartAi,
   onStopAi,
+  onRefreshAi,
   onChangeStrategy,
+  onChangeMaxPositions,
   onBuyTopPick,
   onManualBuy,
   onClosePosition,
@@ -53,6 +59,7 @@ export function ServerAiPanel({
   const [resetInput, setResetInput] = useState(String(aiState?.startingBalanceEur ?? 100));
   const [resetHistory, setResetHistory] = useState(false);
   const [resetErr, setResetErr] = useState<string | null>(null);
+  const [confirmRestart, setConfirmRestart] = useState(false);
 
   const [showBuyForm, setShowBuyForm] = useState(false);
   const [buyMode, setBuyMode] = useState<'eur' | 'shares'>('eur');
@@ -64,8 +71,31 @@ export function ServerAiPanel({
   const [newNotes, setNewNotes] = useState('');
   const [buyErr, setBuyErr] = useState<string | null>(null);
   const [tradeFilter, setTradeFilter] = useState<'all' | 'open' | 'closed'>('all');
+  const [copiedPosId, setCopiedPosId] = useState<string | null>(null);
+
+  const handleCopyTrade = async (pos: ServerAiPosition) => {
+    const targetPct =
+      pos.entryPriceEur > 0 ? ((pos.target1Eur - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const stopPct =
+      pos.entryPriceEur > 0 ? ((pos.stopLossEur - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const text = `BUY ${pos.symbol} @ ${formatEur(pos.entryPriceEur)} | Size: ${formatEur(
+      pos.shares * pos.entryPriceEur
+    )} (${pos.shares} sh) | Stop: ${formatEur(pos.stopLossEur)} (${stopPct.toFixed(1)}%) | Target: ${formatEur(
+      pos.target1Eur
+    )} (+${targetPct.toFixed(1)}%) | Hold: up to 2h`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPosId(pos.id);
+      window.setTimeout(() => setCopiedPosId((prev) => (prev === pos.id ? null : prev)), 2000);
+    } catch {
+      // ignore clipboard restriction
+    }
+  };
 
   const strategy: AiStrategy = aiState?.strategy ?? 'scalp5';
+  const maxOpenPositions = Math.max(1, Math.min(10, Math.round(aiState?.maxOpenPositions ?? 10)));
+  const effectiveMarketStatus = marketStatus ?? aiState?.marketStatus ?? null;
+  const isMarketClosed = Boolean(effectiveMarketStatus && !effectiveMarketStatus.anyRegularOpen);
   const enabled = Boolean(aiState?.enabled);
   const openPositions = aiState?.openPositions ?? [];
   const closedPositions = aiState?.closedPositions ?? [];
@@ -212,11 +242,78 @@ export function ServerAiPanel({
             aria-label="AI strategy"
             className="rounded-md border border-zinc-700 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-400 focus:outline-none"
           >
-            <option value="scalp5">5% Goal (up to 10 trades)</option>
-            <option value="balanced">Balanced (up to 10 trades)</option>
-            <option value="aggressive">Fast Movers (up to 10 trades)</option>
-            <option value="conservative">Steady (up to 10 trades)</option>
+            <option value="scalp5">5%+ Target (5.5% goal)</option>
+            <option value="balanced">Balanced 5–6% (6% goal)</option>
+            <option value="aggressive">Fast Movers 5–7.5% (7.5% goal)</option>
+            <option value="conservative">Steady 5% (5% goal)</option>
           </select>
+
+          <select
+            value={maxOpenPositions}
+            onChange={(e) => onChangeMaxPositions(Number(e.target.value))}
+            disabled={aiBusy}
+            aria-label="Max stocks AI trades at once"
+            className="rounded-md border border-zinc-700 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-400 focus:outline-none"
+          >
+            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+              <option key={n} value={n}>
+                {n} {n === 1 ? 'stock' : 'stocks'} ({Math.round(100 / n)}% each)
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={onRefreshAi}
+            disabled={aiBusy}
+            title="Refresh live prices"
+            aria-label="Refresh live prices"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-zinc-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${aiBusy ? 'animate-spin' : ''}`} />
+          </button>
+
+          {confirmRestart ? (
+            <div className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-1.5 py-1">
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={async () => {
+                  try {
+                    await onResetBalance(metrics.start, true);
+                    setConfirmRestart(false);
+                  } catch {
+                    // error banner handles message
+                  }
+                }}
+                className="rounded bg-red-500 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-red-400 disabled:opacity-50"
+              >
+                Confirm Restart
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmRestart(false)}
+                className="px-1.5 py-0.5 text-[11px] text-zinc-300 hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setShowReset(false);
+                setShowBuyForm(false);
+                setConfirmRestart(true);
+              }}
+              disabled={aiBusy}
+              title="Restart demo account to starting balance with zero stocks and zero trades"
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-red-500/60 hover:text-red-200 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Restart AI</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -251,11 +348,16 @@ export function ServerAiPanel({
           <button
             type="button"
             onClick={onBuyTopPick}
-            disabled={aiBusy}
+            disabled={aiBusy || isMarketClosed}
+            title={
+              isMarketClosed
+                ? 'Market is closed — AI only buys live open-market stocks'
+                : 'Buy top open-market AI pick (5%+ target)'
+            }
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:border-zinc-500 disabled:opacity-50"
           >
             <Play className="h-3 w-3" />
-            <span>{aiBusy ? 'Working...' : 'Buy Top Pick'}</span>
+            <span>{aiBusy ? 'Working...' : isMarketClosed ? 'Market Closed' : 'Buy Top Pick'}</span>
           </button>
 
           <button
@@ -273,6 +375,37 @@ export function ServerAiPanel({
           </button>
         </div>
       </div>
+
+      {effectiveMarketStatus && !effectiveMarketStatus.anyRegularOpen && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs ${
+            effectiveMarketStatus.anyOpen
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-100'
+              : 'border-red-500/40 bg-red-500/10 text-red-100'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            <Clock className="h-4 w-4 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-white">
+                {effectiveMarketStatus.label} — AI trading paused
+              </div>
+              <p className="text-[11px] opacity-90">{effectiveMarketStatus.detail}</p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-[10px]">
+                <span className="rounded bg-black/30 px-1.5 py-0.5">US: {effectiveMarketStatus.usState}</span>
+                <span className="rounded bg-black/30 px-1.5 py-0.5">EU: {effectiveMarketStatus.euState}</span>
+                <span className="rounded bg-black/30 px-1.5 py-0.5">UK: {effectiveMarketStatus.ukState}</span>
+              </div>
+            </div>
+          </div>
+          {effectiveMarketStatus.nextOpenText && (
+            <div className="font-mono text-[11px] opacity-90 sm:whitespace-nowrap">
+              {effectiveMarketStatus.nextOpenText}
+            </div>
+          )}
+        </div>
+      )}
 
       {aiError && (
         <div
@@ -509,13 +642,23 @@ export function ServerAiPanel({
       {/* Live heartbeat status strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 bg-[#09090B] px-3 py-2 text-[11px] font-mono">
         <div className="flex flex-wrap items-center gap-3 text-zinc-300">
-          <span className={enabled ? 'text-emerald-400 font-semibold' : 'text-zinc-400'}>
+          <span
+            className={
+              enabled
+                ? isMarketClosed
+                  ? 'text-amber-300 font-semibold'
+                  : 'text-emerald-400 font-semibold'
+                : 'text-zinc-400'
+            }
+          >
             {enabled
-              ? `● LIVE SERVER (1s · ${aiState?.totalTicks ?? 0} checks${
-                  aiState?.lastTickAtMs
-                    ? ` · ${new Date(aiState.lastTickAtMs).toLocaleTimeString([], { hour12: false })}`
-                    : ''
-                })`
+              ? isMarketClosed
+                ? `● ${effectiveMarketStatus?.label?.toUpperCase() || 'MARKET CLOSED'} — AI ARMED (waits for open · 5%+ only)`
+                : `● LIVE SERVER (1s · ${aiState?.totalTicks ?? 0} checks · 5%+ min${
+                    aiState?.lastTickAtMs
+                      ? ` · ${new Date(aiState.lastTickAtMs).toLocaleTimeString([], { hour12: false })}`
+                      : ''
+                  })`
               : '○ AI PAUSED (same demo account saved)'}
           </span>
         </div>
@@ -528,7 +671,7 @@ export function ServerAiPanel({
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] font-medium text-zinc-400">
-            Trades ({openPositions.length}/10 open · {closedPositions.length} closed)
+            Trades ({openPositions.length}/{maxOpenPositions} open · {closedPositions.length} closed)
           </div>
           <div className="inline-flex rounded-md border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
             <button
@@ -652,21 +795,43 @@ export function ServerAiPanel({
                         {pnlPct.toFixed(2)}%
                       </td>
                       <td className="py-2 px-2 font-sans text-zinc-400 whitespace-nowrap">
-                        {isManual ? 'Manual' : pos.holdHorizon === 'HOLD_1H' ? 'Hold 1h+' : '1–2m Scalp'}
+                        {isManual ? 'Manual' : pos.holdLabel || '5%+ · up to 2h'}
                       </td>
-                      <td className="py-2 pl-2 pr-3 text-right">
-                        {pos.status === 'open' ? (
-                          <button
-                            type="button"
-                            onClick={() => onClosePosition(pos.id)}
-                            disabled={aiBusy}
-                            className="rounded border border-zinc-700 px-2 py-0.5 text-[10px] font-sans text-zinc-200 hover:border-zinc-500 hover:text-white disabled:opacity-50"
-                          >
-                            Sell
-                          </button>
-                        ) : (
-                          <span className="text-[10px] font-sans text-zinc-500">Closed</span>
-                        )}
+                      <td className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {pos.status === 'open' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyTrade(pos)}
+                              title="Copy trade details"
+                              className="inline-flex items-center gap-1 rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] font-sans text-zinc-300 hover:border-zinc-500 hover:text-white"
+                            >
+                              {copiedPosId === pos.id ? (
+                                <Check className="h-2.5 w-2.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5" />
+                              )}
+                              <span>{copiedPosId === pos.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          )}
+                          {pos.status === 'open' ? (
+                            <button
+                              type="button"
+                              onClick={() => onClosePosition(pos.id)}
+                              disabled={aiBusy || (!isManual && isMarketClosed)}
+                              title={
+                                !isManual && isMarketClosed
+                                  ? 'Market is closed — AI positions cannot be sold until open'
+                                  : 'Sell position'
+                              }
+                              className="rounded border border-zinc-700 px-2 py-0.5 text-[10px] font-sans text-zinc-200 hover:border-zinc-500 hover:text-white disabled:opacity-50"
+                            >
+                              {!isManual && isMarketClosed ? 'Closed' : 'Sell'}
+                            </button>
+                          ) : (
+                            <span className="text-[10px] font-sans text-zinc-500">Closed</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

@@ -66,72 +66,72 @@ export const AI_STRATEGY_CONFIG: Record<
   }
 > = {
   scalp5: {
-    label: '5% Goal (10 trades)',
-    description: 'Up to 10 simultaneous trades (~10% each) targeting quick real intraday moves',
+    label: '5%+ Target',
+    description: 'Aiming for at least +5% per trade (minutes to 2h)',
     minScoreToBuy: 50,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: false,
-    stopLossPct: 1.2,
-    takeProfitPct: 3.0,
-    breakevenArmPct: 0.55,
-    breakevenFloorPct: 0.15,
-    trailingArmPct: 1.0,
-    trailingDropPct: 0.35,
+    stopLossPct: 2.2,
+    takeProfitPct: 5.5,
+    breakevenArmPct: 3.0,
+    breakevenFloorPct: 0.8,
+    trailingArmPct: 5.5,
+    trailingDropPct: 0.7,
     buyCooldownMs: 1_000,
     cycleIntervalMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   conservative: {
-    label: 'Steady (10 trades)',
-    description: 'Up to 10 lower-risk picks (~10% each), avoids Extreme swings',
+    label: 'Steady 5%',
+    description: 'Lower-risk picks targeting at least +5% moves within 2 hours',
     minScoreToBuy: 56,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: false,
-    stopLossPct: 1.5,
-    takeProfitPct: 4.0,
-    breakevenArmPct: 0.65,
-    breakevenFloorPct: 0.18,
-    trailingArmPct: 1.4,
-    trailingDropPct: 0.45,
+    stopLossPct: 2.0,
+    takeProfitPct: 5.0,
+    breakevenArmPct: 2.8,
+    breakevenFloorPct: 0.7,
+    trailingArmPct: 5.3,
+    trailingDropPct: 0.65,
     buyCooldownMs: 1_000,
     cycleIntervalMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   balanced: {
-    label: 'Balanced (10 trades)',
-    description: 'Up to 10 momentum, news catalyst & dip trades (~10% each)',
+    label: 'Balanced 5–6%',
+    description: 'Momentum & catalyst trades targeting +5–6% moves within 2 hours',
     minScoreToBuy: 52,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: true,
-    stopLossPct: 2.0,
-    takeProfitPct: 5.5,
-    breakevenArmPct: 0.8,
-    breakevenFloorPct: 0.2,
-    trailingArmPct: 1.8,
-    trailingDropPct: 0.6,
+    stopLossPct: 2.5,
+    takeProfitPct: 6.0,
+    breakevenArmPct: 3.2,
+    breakevenFloorPct: 0.8,
+    trailingArmPct: 5.8,
+    trailingDropPct: 0.8,
     buyCooldownMs: 1_000,
     cycleIntervalMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   aggressive: {
-    label: 'Fast Movers (10 trades)',
-    description: 'Up to 10 volatile stocks (~10% each) targeting big intraday swings',
+    label: 'Fast Movers 5–7.5%',
+    description: 'Volatile stocks targeting +5–7.5% intraday swings within 2 hours',
     minScoreToBuy: 46,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: true,
-    stopLossPct: 2.8,
-    takeProfitPct: 8.5,
-    breakevenArmPct: 1.0,
-    breakevenFloorPct: 0.25,
-    trailingArmPct: 2.2,
-    trailingDropPct: 0.75,
+    stopLossPct: 3.0,
+    takeProfitPct: 7.5,
+    breakevenArmPct: 3.5,
+    breakevenFloorPct: 0.9,
+    trailingArmPct: 6.2,
+    trailingDropPct: 0.95,
     buyCooldownMs: 1_000,
     cycleIntervalMs: 1_000,
     dailyTargetPct: 5,
@@ -158,21 +158,21 @@ export function evaluateHoldHorizon(quote: StockQuote): {
   label: string;
 } {
   if (quote.driverLabel === 'Dilution Risk' || quote.newsSentiment === 'Bearish') {
-    return { horizon: 'SCALP', label: 'Quick exit / Scalp' };
+    return { horizon: 'SCALP', label: 'Quick exit / Risk' };
   }
   const move1h = quote.timeframeStats?.['1h']?.avgPct ?? quote.avg2hMovePct ?? 0;
   const move2h = quote.timeframeStats?.['2h']?.avgPct ?? quote.avg2hMovePct ?? 0;
   const bullishNews = quote.newsSentiment === 'Bullish' && quote.newsScore >= 16;
   const strongRoom =
-    (quote.upside5dPct !== null && quote.upside5dPct >= 4) || quote.plan.reward1Pct >= 4.5;
+    (quote.upside5dPct !== null && quote.upside5dPct >= 4) || quote.plan.reward1Pct >= 4.0;
   const healthyTrend =
     quote.changePct >= 0.2 && quote.changePct <= 8.5 && quote.relVolume >= 1.15;
-  const enoughSwing = move1h >= 1.2 || move2h >= 2.2;
+  const enoughSwing = move1h >= 1.8 || move2h >= 3.0;
 
   if ((bullishNews && strongRoom && quote.changePct >= -0.5) || (healthyTrend && strongRoom && enoughSwing)) {
-    return { horizon: 'HOLD_1H', label: 'Hold 1h+ (upside setup)' };
+    return { horizon: 'HOLD_1H', label: '5%+ · up to 2h' };
   }
-  return { horizon: 'SCALP', label: '1–2m Scalp' };
+  return { horizon: 'HOLD_1H', label: '5%+ · mins–2h' };
 }
 
 export function scoreStockForAi(
@@ -342,6 +342,8 @@ export function evaluateAiExit(
     if (!isAiPosition(pos)) continue;
     const q = quotesMap.get(pos.symbol);
     if (!q || q.priceEur <= 0) continue;
+    // AI cannot sell while market is closed or in extended/pre-market hours
+    if (q.marketState === 'CLOSED' || q.marketState === 'PRE' || q.marketState === 'POST') continue;
 
     const live = q.priceEur;
     const prevPeak = peakPrices.get(pos.id) ?? pos.entryPriceEur;
@@ -357,8 +359,9 @@ export function evaluateAiExit(
       pos.entryPriceEur > 0 ? ((peak - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
     const pullbackFromPeakPct = peak > 0 ? ((peak - live) / peak) * 100 : 0;
 
-    // 1) Hard take-profit target hit (always bank full target)
-    if (pos.target1Eur > 0 && live >= pos.target1Eur) {
+    // 1) Hard take-profit target hit (AI strictly requires at least +5.0% profit)
+    const effectiveTargetEur = Math.max(pos.target1Eur, pos.entryPriceEur * 1.05);
+    if (effectiveTargetEur > 0 && live >= effectiveTargetEur && pnlPct >= 5.0) {
       return {
         position: pos,
         exitPriceEur: live,
@@ -366,15 +369,15 @@ export function evaluateAiExit(
       };
     }
 
-    // 2) Emergency live news exits (always exit regardless of hold horizon)
-    if (q.driverLabel === 'Dilution Risk') {
+    // 2) Emergency live news exits (only cut losing trades — never dump a green trade below +5.0%)
+    if (q.driverLabel === 'Dilution Risk' && pnlPct < 0) {
       return {
         position: pos,
         exitPriceEur: live,
-        reason: `News dilution exit (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`,
+        reason: `News dilution exit (${pnlPct.toFixed(1)}%)`,
       };
     }
-    if (q.newsSentiment === 'Bearish' && q.newsScore <= -15) {
+    if (q.newsSentiment === 'Bearish' && q.newsScore <= -18 && pnlPct < 0) {
       return {
         position: pos,
         exitPriceEur: live,
@@ -382,7 +385,7 @@ export function evaluateAiExit(
       };
     }
 
-    // 3) Hard capital-protection stop-loss
+    // 3) Hard downside stop-loss (risk protection only)
     if (pos.stopLossEur > 0 && live <= pos.stopLossEur) {
       return {
         position: pos,
@@ -391,59 +394,36 @@ export function evaluateAiExit(
       };
     }
 
-    // 4) Fast 1–2 minute scalp exits when live data does NOT predict a 1h+ climb
-    if (!isHourlyHold) {
-      if (holdMs >= 60_000 && pnlPct >= 0.35 && pullbackFromPeakPct >= 0.15) {
-        return {
-          position: pos,
-          exitPriceEur: live,
-          reason: `Fast scalp profit (${Math.floor(holdMs / 1000)}s · +${pnlPct.toFixed(2)}%)`,
-        };
-      }
-      if (holdMs >= 120_000 && pnlPct >= 0.2) {
-        return {
-          position: pos,
-          exitPriceEur: live,
-          reason: `2m scalp bank (+${pnlPct.toFixed(2)}%)`,
-        };
-      }
-      if (holdMs >= 180_000 && pnlPct <= -0.1 && pnlPct > -0.6 && q.newsSentiment !== 'Bullish') {
-        return {
-          position: pos,
-          exitPriceEur: live,
-          reason: `Stalled scalp exit (${pnlPct.toFixed(2)}%)`,
-        };
-      }
-    }
-
-    // 5) Profit ratchet floors (1h+ holds get slightly wider breathing room so hourly trends don't get shook out early)
-    const beArm = isHourlyHold ? Math.max(cfg.breakevenArmPct, 0.9) : cfg.breakevenArmPct;
+    // 4) Profit ratchet floors (strictly >= +5.0% locked profit for AI)
     let ratchetFloorPct: number | null = null;
-    if (peakGainPct >= 4.0) ratchetFloorPct = isHourlyHold ? 2.8 : 3.1;
-    else if (peakGainPct >= 3.0) ratchetFloorPct = isHourlyHold ? 1.9 : 2.2;
-    else if (peakGainPct >= 2.0) ratchetFloorPct = isHourlyHold ? 1.1 : 1.35;
-    else if (peakGainPct >= 1.2) ratchetFloorPct = isHourlyHold ? 0.5 : 0.65;
-    else if (peakGainPct >= beArm) ratchetFloorPct = cfg.breakevenFloorPct;
+    if (peakGainPct >= 8.0) ratchetFloorPct = 6.5;
+    else if (peakGainPct >= 7.0) ratchetFloorPct = 5.8;
+    else if (peakGainPct >= 6.2) ratchetFloorPct = 5.2;
+    else if (peakGainPct >= 5.5) ratchetFloorPct = 5.0;
 
-    if (ratchetFloorPct !== null && pnlPct <= ratchetFloorPct) {
+    if (ratchetFloorPct !== null && pnlPct <= ratchetFloorPct && pnlPct >= 5.0) {
       return {
         position: pos,
         exitPriceEur: live,
-        reason:
-          ratchetFloorPct <= cfg.breakevenFloorPct
-            ? `Breakeven shield exit (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`
-            : `Profit ratchet lock (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`,
+        reason: `Profit lock exit (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`,
       };
     }
 
-    // 6) Trailing profit lock: protect gains on fast pullback
-    const trailArm = isHourlyHold ? Math.max(cfg.trailingArmPct, 1.6) : cfg.trailingArmPct;
-    const trailDrop = isHourlyHold ? Math.max(tightDropPct, 0.6) : tightDropPct;
-    if (peakGainPct >= trailArm && pullbackFromPeakPct >= trailDrop && pnlPct > 0.15) {
+    // 5) Trailing profit lock: strictly >= 5.0%
+    if (peakGainPct >= cfg.trailingArmPct && pullbackFromPeakPct >= tightDropPct && pnlPct >= 5.0) {
       return {
         position: pos,
         exitPriceEur: live,
-        reason: `${isHourlyHold ? '1h+ hold' : 'Scalp'} trailing lock (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`,
+        reason: `Trailing profit lock (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`,
+      };
+    }
+
+    // 6) Past 2-hour hold: only close once >= +5.0% is achieved (never take a tiny <5% win)
+    if (holdMs >= 7_200_000 && pnlPct >= 5.0) {
+      return {
+        position: pos,
+        exitPriceEur: live,
+        reason: `2h target reached (+${pnlPct.toFixed(2)}%)`,
       };
     }
   }

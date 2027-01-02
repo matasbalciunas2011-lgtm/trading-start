@@ -1,6 +1,6 @@
 import { Lock, LogOut, User as UserIcon } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { AppTab } from '../types';
+import type { AppTab, MarketSessionSummary } from '../types';
 
 interface TopNavProps {
   activeTab: AppTab;
@@ -13,6 +13,7 @@ interface TopNavProps {
   openPositionsCount: number;
   unreadAlertsCount: number;
   aiActive?: boolean;
+  marketStatus?: MarketSessionSummary | null;
 }
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string }> = [
@@ -33,17 +34,47 @@ export function TopNav({
   openPositionsCount,
   unreadAlertsCount,
   aiActive = false,
+  marketStatus = null,
 }: TopNavProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090B]/95 backdrop-blur-md">
       <div className="mx-auto flex h-14 max-w-[1600px] items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6">
-        <button
-          type="button"
-          onClick={() => onTabChange('scanner')}
-          className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300 rounded-sm"
-        >
-          Balt Trading
-        </button>
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => onTabChange('scanner')}
+            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300 rounded-sm"
+          >
+            Balt Trading
+          </button>
+          {marketStatus && (
+            <span
+              title={
+                marketStatus.nextOpenText
+                  ? `${marketStatus.detail} · ${marketStatus.nextOpenText}`
+                  : marketStatus.detail
+              }
+              className={`hidden md:inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap ${
+                marketStatus.anyRegularOpen
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : marketStatus.anyOpen
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  : 'border-red-500/40 bg-red-500/10 text-red-300'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  marketStatus.anyRegularOpen
+                    ? 'bg-emerald-400'
+                    : marketStatus.anyOpen
+                    ? 'bg-amber-400'
+                    : 'bg-red-400'
+                }`}
+              />
+              {marketStatus.label}
+            </span>
+          )}
+        </div>
 
         <nav className="flex items-center gap-4 overflow-x-auto sm:gap-7" aria-label="Primary">
           {NAV_ITEMS.map((item) => {

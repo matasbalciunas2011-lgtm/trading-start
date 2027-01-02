@@ -154,7 +154,190 @@ interface StockQuoteServer {
     riskRewardRatio: number;
   };
   updatedAt: number;
-  dataSource: 'live_yahoo' | 'simulated_preview';
+  dataSource: 'live_yahoo';
+}
+
+interface MarketSessionSummaryServer {
+  anyOpen: boolean;
+  anyRegularOpen: boolean;
+  usState: StockQuoteServer['marketState'];
+  euState: StockQuoteServer['marketState'];
+  ukState: StockQuoteServer['marketState'];
+  label: string;
+  detail: string;
+  nextOpenText: string;
+  checkedAtMs: number;
+}
+
+function getTzDateParts(date: Date, timeZone: string): {
+  year: number;
+  month: number;
+  dayNum: number;
+  weekday: string;
+  hour: number;
+  minute: number;
+} {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  const rawHour = Number(get('hour'));
+  return {
+    year: Number(get('year')),
+    month: Number(get('month')),
+    dayNum: Number(get('day')),
+    weekday: get('weekday') || 'Sat',
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: Number(get('minute')),
+  };
+}
+
+function getTzClock(now: Date, timeZone: string): { day: string; mins: number; isWeekend: boolean } {
+  const p = getTzDateParts(now, timeZone);
+  return { day: p.weekday, mins: p.hour * 60 + p.minute, isWeekend: p.weekday === 'Sat' || p.weekday === 'Sun' };
+}
+
+function getNextExchangeOpenDate(now: Date, timeZone: string, openHour: number, openMinute: number): Date {
+  const base = getTzDateParts(now, timeZone);
+  for (let offset = 0; offset <= 4; offset++) {
+    const calendarRef = new Date(Date.UTC(base.year, base.month - 1, base.dayNum + offset, 12, 0, 0));
+    const local = getTzDateParts(calendarRef, timeZone);
+    if (local.weekday === 'Sat' || local.weekday === 'Sun') continue;
+
+    const guessUtc = Date.UTC(local.year, local.month - 1, local.dayNum, openHour, openMinute, 0);
+    const atGuess = getTzDateParts(new Date(guessUtc), timeZone);
+    const guessAsUtc = Date.UTC(atGuess.year, atGuess.month - 1, atGuess.dayNum, atGuess.hour, atGuess.minute, 0);
+    let targetUtc = guessUtc - (guessAsUtc - guessUtc);
+    const atPass2 = getTzDateParts(new Date(targetUtc), timeZone);
+    const pass2AsUtc = Date.UTC(atPass2.year, atPass2.month - 1, atPass2.dayNum, atPass2.hour, atPass2.minute, 0);
+    targetUtc = targetUtc - (pass2AsUtc - guessUtc);
+
+    if (targetUtc > now.getTime()) {
+      return new Date(targetUtc);
+    }
+  }
+  return new Date(now.getTime() + 86_400_000);
+}
+
+function formatVilniusOpen(target: Date, now: Date): string {
+  const nowV = getTzDateParts(now, 'Europe/Vilnius');
+  const tgtV = getTzDateParts(target, 'Europe/Vilnius');
+  const timeStr = `${String(tgtV.hour).padStart(2, '0')}:${String(tgtV.minute).padStart(2, '0')}`;
+  const isSameDay =
+    nowV.year === tgtV.year && nowV.month === tgtV.month && nowV.dayNum === tgtV.dayNum;
+  return isSameDay ? timeStr : `${tgtV.weekday} ${timeStr}`;
+}
+
+function computeMarketStatus(quotesList: StockQuoteServer[] = []): MarketSessionSummaryServer {
+  const now = new Date();
+  const checkedAtMs = now.getTime();
+  const ny = getTzClock(now, 'America/New_York');
+  const berlin = getTzClock(now, 'Europe/Berlin');
+  const london = getTzClock(now, 'Europe/London');
+
+  let usState: StockQuoteServer['marketState'] = 'CLOSED';
+  if (!ny.isWeekend) {
+    if (ny.mins >= 570 && ny.mins < 960) usState = 'REGULAR';
+    else if (ny.mins >= 240 && ny.mins < 570) usState = 'PRE';
+    else if (ny.mins >= 960 && ny.mins < 1200) usState = 'POST';
+  }
+
+  let euState: StockQuoteServer['marketState'] = 'CLOSED';
+  if (!berlin.isWeekend && berlin.mins >= 540 && berlin.mins < 1050) {
+    euState = 'REGULAR';
+  }
+
+  let ukState: StockQuoteServer['marketState'] = 'CLOSED';
+  if (!london.isWeekend && london.mins >= 480 && london.mins < 990) {
+    ukState = 'REGULAR';
+  }
+
+  // Respect live holiday/halt CLOSED signals if all quotes for a region report CLOSED
+  if (quotesList.length > 0) {
+    const usQuotes = quotesList.filter((q) => q.region === 'US' && q.marketState !== 'UNKNOWN');
+    const euQuotes = quotesList.filter(
+      (q) => q.region === 'EU' && !q.symbol.endsWith('.L') && q.marketState !== 'UNKNOWN'
+    );
+    const ukQuotes = quotesList.filter(
+      (q) => q.symbol.endsWith('.L') && q.marketState !== 'UNKNOWN'
+    );
+    if (usQuotes.length >= 2 && usQuotes.every((q) => q.marketState === 'CLOSED')) usState = 'CLOSED';
+    if (euQuotes.length >= 2 && euQuotes.every((q) => q.marketState === 'CLOSED')) euState = 'CLOSED';
+    if (ukQuotes.length >= 2 && ukQuotes.every((q) => q.marketState === 'CLOSED')) ukState = 'CLOSED';
+  }
+
+  const anyRegularOpen = usState === 'REGULAR' || euState === 'REGULAR' || ukState === 'REGULAR';
+  const anyOpen = anyRegularOpen || usState === 'PRE' || usState === 'POST';
+
+  const openNames: string[] = [];
+  if (usState === 'REGULAR') openNames.push('US');
+  if (euState === 'REGULAR') openNames.push('EU');
+  if (ukState === 'REGULAR') openNames.push('UK');
+
+  const euOpenV = formatVilniusOpen(getNextExchangeOpenDate(now, 'Europe/Berlin', 9, 0), now);
+  const ukOpenV = formatVilniusOpen(getNextExchangeOpenDate(now, 'Europe/London', 8, 0), now);
+  const usOpenV = formatVilniusOpen(getNextExchangeOpenDate(now, 'America/New_York', 9, 30), now);
+
+  let label = 'Market Closed';
+  let detail = '';
+  let nextOpenText = `Opens EU ${euOpenV} · UK ${ukOpenV} · US ${usOpenV} (Vilnius)`;
+
+  if (anyRegularOpen) {
+    label = `${openNames.join(' & ')} Open`;
+    detail = `Live regular trading active (${openNames.join(', ')})`;
+    const pending: string[] = [];
+    if (euState !== 'REGULAR') pending.push(`EU ${euOpenV}`);
+    if (ukState !== 'REGULAR') pending.push(`UK ${ukOpenV}`);
+    if (usState !== 'REGULAR') pending.push(`US ${usOpenV}`);
+    nextOpenText = pending.length > 0 ? `Next open: ${pending.join(' · ')} (Vilnius)` : '';
+  } else if (usState === 'PRE') {
+    label = 'US Pre-Market';
+    detail = `Regular session is closed · AI waits for open (${usOpenV} Vilnius time)`;
+    nextOpenText = `US opens ${usOpenV} (Vilnius)`;
+  } else if (usState === 'POST') {
+    label = 'US After-Hours';
+    detail = 'Regular session is closed · AI waits for next open';
+    nextOpenText = `Next open: EU ${euOpenV} · UK ${ukOpenV} · US ${usOpenV} (Vilnius)`;
+  } else if (ny.isWeekend && berlin.isWeekend) {
+    label = 'Market Closed';
+    detail = 'Weekend — US, UK & EU exchanges are closed.';
+    nextOpenText = `Opens EU ${euOpenV} · UK ${ukOpenV} · US ${usOpenV} (Vilnius)`;
+  } else {
+    label = 'Market Closed';
+    detail = 'All tracked exchanges are closed right now.';
+    nextOpenText = `Opens EU ${euOpenV} · UK ${ukOpenV} · US ${usOpenV} (Vilnius)`;
+  }
+
+  return {
+    anyOpen,
+    anyRegularOpen,
+    usState,
+    euState,
+    ukState,
+    label,
+    detail,
+    nextOpenText,
+    checkedAtMs,
+  };
+}
+
+function isQuoteRegularMarketOpen(
+  q: StockQuoteServer,
+  status: MarketSessionSummaryServer
+): boolean {
+  if (q.marketState === 'REGULAR') return true;
+  if (q.marketState === 'CLOSED' || q.marketState === 'PRE' || q.marketState === 'POST') return false;
+  // UNKNOWN fallback to timezone schedule
+  if (q.symbol.endsWith('.L')) return status.ukState === 'REGULAR';
+  if (q.region === 'EU') return status.euState === 'REGULAR';
+  return status.usState === 'REGULAR';
 }
 
 interface DiscoveredScreenerItem {
@@ -1127,6 +1310,393 @@ async function refreshDirectTickerNewsBatch() {
     // silently keep cached news
   } finally {
     directNewsRefreshing = false;
+  }
+}
+
+const ALL_INTEL_SOURCES = [
+  'Politics & Policy',
+  'BBC World',
+  'Politico',
+  'Fed & ECB',
+  'Macro Economy',
+  'Energy & Oil',
+  'Commodities',
+  'Crypto',
+  'Tech & AI',
+  'SEC Filings',
+  'GlobeNewswire',
+  'PR Newswire',
+  'MarketWatch',
+  'CNBC',
+  'Google News',
+  'Bing News',
+  'Reddit',
+  'Stocktwits',
+  'Ticker RSS',
+];
+
+const newsFeedStatus = {
+  totalScans: 0,
+  lastScanAtMs: 0,
+  lastSource: 'Starting...',
+  lastCategory: 'Global',
+  lastHeadline: null as string | null,
+  headlinesIndexed: 0,
+  tickersWithNews: 0,
+  sourcesActive: ALL_INTEL_SOURCES,
+  macroScore: 0,
+  macroMood: 'Neutral' as 'Risk-On' | 'Neutral' | 'Risk-Off',
+};
+
+let oneSecIntelInFlight = false;
+let oneSecIntelCursor = 0;
+const recentGlobalHeadlines: ParsedRssItem[] = [];
+const recentGlobalHeadlineKeys = new Set<string>();
+const macroScoreSamples: number[] = [];
+
+function scoreMacroHeadline(title: string): number {
+  const t = title.toLowerCase();
+  let pts = 0;
+  if (/\b(rate cut|dovish|stimulus|trade deal|ceasefire|peace deal|soft landing|gdp beats|jobs beat|cooling inflation|boom|surge|rally|ai spending|defense contract)\b/.test(t)) {
+    pts += 12;
+  }
+  if (/\b(tariff|tariffs|sanction|sanctions|war|missile|invasion|airstrike|shutdown|default|recession|stagflation|inflation spikes|rate hike|hawkish|crash|sell-off|crisis|bank run|ban|export control)\b/.test(t)) {
+    pts -= 14;
+  }
+  return pts;
+}
+
+function updateMacroMood(scoreDelta: number) {
+  if (scoreDelta === 0) return;
+  macroScoreSamples.push(scoreDelta);
+  if (macroScoreSamples.length > 60) macroScoreSamples.shift();
+  const sum = macroScoreSamples.reduce((a, b) => a + b, 0);
+  const clamped = Math.max(-100, Math.min(100, Math.round(sum * 0.8)));
+  newsFeedStatus.macroScore = clamped;
+  newsFeedStatus.macroMood = clamped >= 12 ? 'Risk-On' : clamped <= -12 ? 'Risk-Off' : 'Neutral';
+}
+
+function mergeTickerHeadlines(sym: string, incoming: ParsedRssItem[], now: number) {
+  if (incoming.length === 0) return;
+  const existing = directHeadlineCache.get(sym)?.items ?? [];
+  const seen = new Set<string>();
+  const merged: ParsedRssItem[] = [];
+  for (const h of [...incoming, ...existing]) {
+    const key = h.title.toLowerCase().slice(0, 65);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(h);
+    }
+    if (merged.length >= 16) break;
+  }
+  directHeadlineCache.set(sym, { items: merged, fetchedAt: now });
+
+  let totalScore = 0;
+  let socialCount = 0;
+  let hasDilutionRisk = false;
+  let bestItem: ParsedRssItem | null = null;
+  let bestWeight = -1;
+  for (const h of merged) {
+    const res = scoreHeadlineWeighted(h.title);
+    totalScore += res.points;
+    if (res.isSocial || h.sourceType === 'Social') socialCount += 1;
+    if (res.isDilution) hasDilutionRisk = true;
+    const label = detectDriverLabel(h.title);
+    const driverBonus = label && label !== 'Market News' ? 10 : 0;
+    const absWeight = Math.abs(res.points) + driverBonus + (h.link ? 5 : 0);
+    if (absWeight > bestWeight) {
+      bestWeight = absWeight;
+      bestItem = h;
+    }
+  }
+  const clampedScore = Math.max(-100, Math.min(100, Math.round(totalScore)));
+  const sentiment: TickerNewsIntel['sentiment'] =
+    clampedScore >= 10 ? 'Bullish' : clampedScore <= -10 ? 'Bearish' : 'Neutral';
+
+  liveIntelMap.set(sym, {
+    sentiment,
+    score: clampedScore,
+    newsCount: merged.length,
+    socialMentions: socialCount,
+    hasDilutionRisk,
+    topHeadline: bestItem?.title.slice(0, 140) || null,
+    topHeadlineUrl: bestItem?.link || null,
+    driverLabel: bestItem ? detectDriverLabel(bestItem.title) : null,
+    newsPublisher: bestItem?.publisher || null,
+    updatedAt: now,
+  });
+}
+
+function getAllKnownSymbolsMap(): Map<string, string> {
+  const knownSymbols = new Map<string, string>();
+  for (const u of SCANNER_UNIVERSE) knownSymbols.set(u.symbol, u.fallbackName);
+  for (const d of discoveryCache.items) {
+    if (!knownSymbols.has(d.symbol)) knownSymbols.set(d.symbol, d.name);
+  }
+  return knownSymbols;
+}
+
+const MULTI_SOURCE_FEEDS: Array<{ source: string; category: string; url: string; maxItems: number; secAtom?: boolean }> = [
+  {
+    source: 'Politics & Policy',
+    category: 'Politics',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(White House OR Congress OR Senate OR EU Commission OR tariffs OR sanctions OR election OR geopolitics) market OR economy OR stocks when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 25,
+  },
+  {
+    source: 'BBC World',
+    category: 'World News',
+    url: 'https://feeds.bbci.co.uk/news/world/rss.xml',
+    maxItems: 20,
+  },
+  {
+    source: 'Politico',
+    category: 'Politics',
+    url: 'https://www.politico.com/rss/politicopicks.xml',
+    maxItems: 20,
+  },
+  {
+    source: 'Fed & ECB',
+    category: 'Central Banks',
+    url: 'https://www.federalreserve.gov/feeds/press_all.xml',
+    maxItems: 15,
+  },
+  {
+    source: 'Fed & ECB',
+    category: 'Central Banks',
+    url: 'https://www.ecb.europa.eu/rss/press.html',
+    maxItems: 15,
+  },
+  {
+    source: 'Macro Economy',
+    category: 'Macro',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(inflation OR CPI OR interest rates OR Federal Reserve OR ECB OR jobs report OR GDP OR recession) when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 25,
+  },
+  {
+    source: 'Energy & Oil',
+    category: 'Energy',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(crude oil OR OPEC OR natural gas OR energy prices OR LNG OR solar) when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 20,
+  },
+  {
+    source: 'Commodities',
+    category: 'Commodities',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(gold price OR silver OR copper OR lithium OR uranium OR supply chain) when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 20,
+  },
+  {
+    source: 'Crypto',
+    category: 'Crypto',
+    url: 'https://www.coindesk.com/arc/outboundfeeds/rss/',
+    maxItems: 20,
+  },
+  {
+    source: 'Tech & AI',
+    category: 'Tech',
+    url: 'https://techcrunch.com/feed/',
+    maxItems: 20,
+  },
+  {
+    source: 'Google News',
+    category: 'Stocks',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(small cap OR penny stock OR biotech OR AI stock) (FDA OR earnings OR contract OR upgrade OR offering OR dilution) when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 25,
+  },
+  {
+    source: 'Bing News',
+    category: 'Global',
+    url: 'https://www.bing.com/news/search?q=' + encodeURIComponent('breaking news stocks economy politics tariffs defense') + '&format=rss',
+    maxItems: 20,
+  },
+  {
+    source: 'SEC Filings',
+    category: 'Filings',
+    url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&start=0&count=30&output=atom',
+    maxItems: 20,
+    secAtom: true,
+  },
+  {
+    source: 'SEC Filings',
+    category: 'Filings',
+    url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=S-3&company=&dateb=&owner=include&start=0&count=20&output=atom',
+    maxItems: 15,
+    secAtom: true,
+  },
+  {
+    source: 'SEC Filings',
+    category: 'Filings',
+    url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start=0&count=20&output=atom',
+    maxItems: 15,
+    secAtom: true,
+  },
+  {
+    source: 'GlobeNewswire',
+    category: 'Press',
+    url: 'https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies',
+    maxItems: 25,
+  },
+  {
+    source: 'PR Newswire',
+    category: 'Press',
+    url: 'https://www.prnewswire.com/rss/news-releases-list.rss',
+    maxItems: 25,
+  },
+  {
+    source: 'MarketWatch',
+    category: 'Markets',
+    url: 'https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines',
+    maxItems: 25,
+  },
+  {
+    source: 'CNBC',
+    category: 'Markets',
+    url: 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114',
+    maxItems: 25,
+  },
+  {
+    source: 'Reddit',
+    category: 'Social',
+    url: 'https://www.reddit.com/r/pennystocks/new/.rss?limit=20',
+    maxItems: 20,
+  },
+  {
+    source: 'Reddit',
+    category: 'Social',
+    url: 'https://www.reddit.com/r/wallstreetbets/new/.rss?limit=20',
+    maxItems: 20,
+  },
+  {
+    source: 'Reddit',
+    category: 'Social',
+    url: 'https://www.reddit.com/r/stocks/new/.rss?limit=20',
+    maxItems: 20,
+  },
+  {
+    source: 'Reddit',
+    category: 'Politics',
+    url: 'https://www.reddit.com/r/worldnews/new/.rss?limit=20',
+    maxItems: 20,
+  },
+  {
+    source: 'Stocktwits',
+    category: 'Social',
+    url: 'https://news.google.com/rss/search?q=' + encodeURIComponent('(site:stocktwits.com OR stocktwits) trending stock when:1d') + '&hl=en-US&gl=US&ceid=US:en',
+    maxItems: 20,
+  },
+];
+
+function parseAtomEntries(xml: string, fallbackPublisher: string, maxItems = 20): ParsedRssItem[] {
+  const out: ParsedRssItem[] = [];
+  const entryRegex = /<entry[^>]*>([\s\S]*?)<\/entry>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = entryRegex.exec(xml)) !== null && out.length < maxItems) {
+    const block = match[1];
+    const titleRaw = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] ?? '';
+    const title = titleRaw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '').trim();
+    const linkHref = /<link[^>]+href="([^"]+)"/i.exec(block)?.[1] ?? '';
+    const updated = /<updated[^>]*>([\s\S]*?)<\/updated>/i.exec(block)?.[1]?.trim() ?? '';
+    if (!title) continue;
+    out.push({
+      title: title.slice(0, 200),
+      link: linkHref,
+      publisher: fallbackPublisher,
+      publishedAt: updated,
+      sourceType: fallbackPublisher.includes('SEC') ? 'Filing' : fallbackPublisher.includes('Reddit') || fallbackPublisher.includes('Stocktwits') ? 'Social' : 'News',
+      sentiment: scoreHeadlineWeighted(title).points >= 5 ? 'Bullish' : scoreHeadlineWeighted(title).points <= -5 ? 'Bearish' : 'Neutral',
+    });
+  }
+  return out;
+}
+
+async function runOneSecondIntelScan(): Promise<void> {
+  if (oneSecIntelInFlight) return;
+  oneSecIntelInFlight = true;
+  try {
+    const slot = oneSecIntelCursor % (MULTI_SOURCE_FEEDS.length + 4);
+    oneSecIntelCursor += 1;
+    const now = Date.now();
+    const knownSymbols = getAllKnownSymbolsMap();
+
+    let sourceName = '';
+    let categoryName = 'Global';
+    let fetchedItems: ParsedRssItem[] = [];
+
+    if (slot < MULTI_SOURCE_FEEDS.length) {
+      const feed = MULTI_SOURCE_FEEDS[slot];
+      sourceName = feed.source;
+      categoryName = feed.category;
+      const xml = await fetchTextWithTimeout(feed.url, 3500).catch(() => '');
+      if (xml) {
+        fetchedItems =
+          feed.secAtom || (feed.source === 'Reddit' && xml.includes('<entry'))
+            ? parseAtomEntries(xml, feed.source, feed.maxItems)
+            : parseRssItems(xml, feed.source, feed.maxItems);
+        for (const h of fetchedItems) {
+          const key = h.title.toLowerCase().slice(0, 65);
+          if (!recentGlobalHeadlineKeys.has(key)) {
+            recentGlobalHeadlineKeys.add(key);
+            recentGlobalHeadlines.unshift(h);
+            if (recentGlobalHeadlines.length > 600) {
+              const removed = recentGlobalHeadlines.pop();
+              if (removed) recentGlobalHeadlineKeys.delete(removed.title.toLowerCase().slice(0, 65));
+            }
+            const macroPts = scoreMacroHeadline(h.title);
+            if (macroPts !== 0) updateMacroMood(macroPts);
+          }
+          for (const [sym, name] of knownSymbols.entries()) {
+            if (matchHeadlineToTicker(h.title, sym, name)) {
+              mergeTickerHeadlines(sym, [h], now);
+            }
+          }
+        }
+      }
+    } else {
+      // Every few seconds also rotate direct ticker RSS & Bing News for active stocks
+      const allSyms = Array.from(knownSymbols.keys());
+      const start = allSyms.length > 0 ? (directNewsCursor % allSyms.length) : 0;
+      const batchSyms: string[] = [];
+      for (let i = 0; i < Math.min(4, allSyms.length); i++) {
+        batchSyms.push(allSyms[(start + i) % allSyms.length]);
+      }
+      directNewsCursor = allSyms.length > 0 ? (start + 4) % allSyms.length : 0;
+      sourceName = slot % 2 === 0 ? 'Ticker RSS' : 'Bing News';
+      categoryName = 'Stocks';
+
+      const batchResults = await mapWithConcurrency(batchSyms, 4, async (sym) => {
+        try {
+          const url =
+            sourceName === 'Ticker RSS'
+              ? `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(sym)}&region=US&lang=en-US`
+              : `https://www.bing.com/news/search?q=${encodeURIComponent(sym + ' stock')}&format=rss`;
+          const xml = await fetchTextWithTimeout(url, 3200);
+          return { sym, items: parseRssItems(xml, sourceName, 6) };
+        } catch {
+          return { sym, items: [] as ParsedRssItem[] };
+        }
+      });
+
+      for (const row of batchResults) {
+        if (row.items.length > 0) {
+          mergeTickerHeadlines(row.sym, row.items, now);
+          fetchedItems.push(...row.items);
+        }
+      }
+    }
+
+    newsFeedStatus.totalScans += 1;
+    newsFeedStatus.lastScanAtMs = now;
+    newsFeedStatus.lastSource = sourceName;
+    newsFeedStatus.lastCategory = categoryName;
+    if (fetchedItems.length > 0) {
+      newsFeedStatus.lastHeadline = fetchedItems[0].title.slice(0, 140);
+    }
+    newsFeedStatus.headlinesIndexed = recentGlobalHeadlines.length;
+    newsFeedStatus.tickersWithNews = liveIntelMap.size;
+  } catch {
+    // keep previous intel state cleanly
+  } finally {
+    oneSecIntelInFlight = false;
   }
 }
 
@@ -2290,9 +2860,11 @@ app.get('/api/market/quotes', async (req, res) => {
 
     const filtered = Array.from(mergedMap.values());
     filtered.sort((a, b) => b.setupScore - a.setupScore || b.plan.reward1Pct - a.plan.reward1Pct);
+    const marketStatus = computeMarketStatus(filtered);
 
     res.json({
       quotes: filtered,
+      marketStatus,
       totalScanned: symbolsToFetch.size + discovered.items.length,
       totalReturned: filtered.length,
       excludedAboveMax: 0,
@@ -2709,6 +3281,7 @@ interface ServerAiAccountState {
   createdAtMs: number;
   enabled: boolean;
   strategy: ServerAiStrategy;
+  maxOpenPositions?: number;
   startingBalanceEur: number;
   cashBalanceEur: number;
   realizedPnlEur: number;
@@ -2747,70 +3320,84 @@ const SERVER_AI_STRATEGY_CONFIG: Record<
   }
 > = {
   scalp5: {
-    label: '5% Goal (10 trades)',
+    label: '5%+ Target',
     minScoreToBuy: 50,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: false,
-    stopLossPct: 1.2,
-    takeProfitPct: 3.0,
-    breakevenArmPct: 0.55,
-    breakevenFloorPct: 0.15,
-    trailingArmPct: 1.0,
-    trailingDropPct: 0.35,
+    stopLossPct: 2.2,
+    takeProfitPct: 5.5,
+    breakevenArmPct: 3.0,
+    breakevenFloorPct: 0.8,
+    trailingArmPct: 5.5,
+    trailingDropPct: 0.7,
     buyCooldownMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   conservative: {
-    label: 'Steady (10 trades)',
+    label: 'Steady 5%',
     minScoreToBuy: 56,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: false,
-    stopLossPct: 1.5,
-    takeProfitPct: 4.0,
-    breakevenArmPct: 0.65,
-    breakevenFloorPct: 0.18,
-    trailingArmPct: 1.4,
-    trailingDropPct: 0.45,
+    stopLossPct: 2.0,
+    takeProfitPct: 5.0,
+    breakevenArmPct: 2.8,
+    breakevenFloorPct: 0.7,
+    trailingArmPct: 5.3,
+    trailingDropPct: 0.65,
     buyCooldownMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   balanced: {
-    label: 'Balanced (10 trades)',
+    label: 'Balanced 5–6%',
     minScoreToBuy: 52,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: true,
-    stopLossPct: 2.0,
-    takeProfitPct: 5.5,
-    breakevenArmPct: 0.8,
-    breakevenFloorPct: 0.2,
-    trailingArmPct: 1.8,
-    trailingDropPct: 0.6,
+    stopLossPct: 2.5,
+    takeProfitPct: 6.0,
+    breakevenArmPct: 3.2,
+    breakevenFloorPct: 0.8,
+    trailingArmPct: 5.8,
+    trailingDropPct: 0.8,
     buyCooldownMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
   aggressive: {
-    label: 'Fast Movers (10 trades)',
+    label: 'Fast Movers 5–7.5%',
     minScoreToBuy: 46,
     maxOpenPositions: 10,
     allocationPct: 0.1,
     allowExtremeRisk: true,
-    stopLossPct: 2.8,
-    takeProfitPct: 8.5,
-    breakevenArmPct: 1.0,
-    breakevenFloorPct: 0.25,
-    trailingArmPct: 2.2,
-    trailingDropPct: 0.75,
+    stopLossPct: 3.0,
+    takeProfitPct: 7.5,
+    breakevenArmPct: 3.5,
+    breakevenFloorPct: 0.9,
+    trailingArmPct: 6.2,
+    trailingDropPct: 0.95,
     buyCooldownMs: 1_000,
     dailyTargetPct: 5,
     drawdownBrakePct: -100,
   },
 };
+
+function sanitizeMaxOpenPositions(raw: unknown): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return 10;
+  return Math.max(1, Math.min(10, n));
+}
+
+function getEffectiveMaxOpenPositions(acct: ServerAiAccountState): number {
+  return sanitizeMaxOpenPositions(acct.maxOpenPositions ?? 10);
+}
+
+function getEffectiveAllocationPct(acct: ServerAiAccountState): number {
+  return 1 / getEffectiveMaxOpenPositions(acct);
+}
 
 const VALID_AI_STRATEGIES = new Set<ServerAiStrategy>([
   'scalp5',
@@ -2846,6 +3433,7 @@ function createFreshAiAccount(
     createdAtMs: Date.now(),
     enabled: false,
     strategy: 'scalp5',
+    maxOpenPositions: 10,
     startingBalanceEur: cleanBalance,
     cashBalanceEur: cleanBalance,
     realizedPnlEur: 0,
@@ -2888,6 +3476,7 @@ function loadAiStateFromDisk() {
         createdAtMs: Number(acct.createdAtMs) || Date.now(),
         enabled: Boolean(acct.enabled),
         strategy,
+        maxOpenPositions: sanitizeMaxOpenPositions(acct.maxOpenPositions ?? 10),
         openPositions: Array.isArray(acct.openPositions) ? acct.openPositions.slice(0, 20) : [],
         closedPositions: Array.isArray(acct.closedPositions) ? acct.closedPositions.slice(0, 100) : [],
         logs: Array.isArray(acct.logs) ? acct.logs.slice(0, 50) : [],
@@ -2953,23 +3542,23 @@ function evaluateServerHoldHorizon(quote: StockQuoteServer): {
   label: string;
 } {
   if (quote.driverLabel === 'Dilution Risk' || quote.newsSentiment === 'Bearish') {
-    return { horizon: 'SCALP', label: 'Quick exit / Scalp' };
+    return { horizon: 'SCALP', label: 'Quick exit / Risk' };
   }
   const move1h = quote.timeframeStats?.['1h']?.avgPct ?? quote.avg2hMovePct ?? 0;
   const move2h = quote.timeframeStats?.['2h']?.avgPct ?? quote.avg2hMovePct ?? 0;
   const bullishNews = quote.newsSentiment === 'Bullish' && quote.newsScore >= 16;
   const strongRoom =
-    (quote.upside5dPct !== null && quote.upside5dPct >= 4) || quote.plan.reward1Pct >= 4.5;
+    (quote.upside5dPct !== null && quote.upside5dPct >= 4) || quote.plan.reward1Pct >= 4.0;
   const healthyTrend = quote.changePct >= 0.2 && quote.changePct <= 8.5 && quote.relVolume >= 1.15;
-  const enoughSwing = move1h >= 1.2 || move2h >= 2.2;
+  const enoughSwing = move1h >= 1.8 || move2h >= 3.0;
 
   if (
     (bullishNews && strongRoom && quote.changePct >= -0.5) ||
     (healthyTrend && strongRoom && enoughSwing)
   ) {
-    return { horizon: 'HOLD_1H', label: 'Hold 1h+ (upside setup)' };
+    return { horizon: 'HOLD_1H', label: '5%+ · up to 2h' };
   }
-  return { horizon: 'SCALP', label: '1–2m Scalp' };
+  return { horizon: 'HOLD_1H', label: '5%+ · mins–2h' };
 }
 
 interface ServerAiScoredPick {
@@ -3060,12 +3649,20 @@ function scoreQuoteForServerAi(
     score += 10;
   }
 
+  // Factor live global politics / central bank / macro risk mood into AI entry scoring
+  if (newsFeedStatus.macroScore >= 12) {
+    score += Math.min(6, Math.round(newsFeedStatus.macroScore / 8));
+  } else if (newsFeedStatus.macroScore <= -12) {
+    score -= Math.min(6, Math.round(Math.abs(newsFeedStatus.macroScore) / 8));
+  }
+
   const finalScore = Math.max(0, Math.min(100, Math.round(score)));
   const effectiveStopPct = Math.max(0.5, cfg.stopLossPct * risk.tightStopScale);
+  const takeProfitPct = Math.max(5.0, cfg.takeProfitPct);
   const entry = Math.max(0.0001, quote.priceEur);
   const stopLossEur = roundPrice(entry * (1 - effectiveStopPct / 100));
-  const target1Eur = roundPrice(entry * (1 + cfg.takeProfitPct / 100));
-  const target2Eur = roundPrice(entry * (1 + (cfg.takeProfitPct * 1.6) / 100));
+  const target1Eur = roundPrice(entry * (1 + takeProfitPct / 100));
+  const target2Eur = roundPrice(entry * (1 + (takeProfitPct * 1.6) / 100));
   const requiredScore = cfg.minScoreToBuy + risk.extraMinScore;
   const horizonInfo = evaluateServerHoldHorizon(quote);
 
@@ -3153,18 +3750,27 @@ function executeServerAiBuy(
   isManual: boolean
 ): boolean {
   const cfg = SERVER_AI_STRATEGY_CONFIG[acct.strategy];
+  const maxAllowed = getEffectiveMaxOpenPositions(acct);
+  if (!isManual) {
+    const buyMarketStatus = computeMarketStatus([
+      pick.quote,
+      ...Array.from(quoteCache.values()).map((c) => c.quote),
+    ]);
+    if (!isQuoteRegularMarketOpen(pick.quote, buyMarketStatus)) return false;
+  }
   if (acct.openPositions.some((p) => p.symbol === pick.quote.symbol)) return false;
-  if (!isManual && acct.openPositions.length >= cfg.maxOpenPositions) return false;
+  if (!isManual && acct.openPositions.length >= maxAllowed) return false;
   if (acct.cashBalanceEur < 2) return false;
 
-  // Size each trade off TOTAL account equity (not shrinking leftover cash) so every position is meaningful
+  // Size each trade off TOTAL account equity divided by chosen max stocks (1 stock = 100%, 2 = 50%, 10 = 10%)
   let openValueEur = 0;
   for (const p of acct.openPositions) {
     const liveP = quoteCache.get(p.symbol)?.quote.priceEur ?? p.entryPriceEur;
     openValueEur += p.shares * liveP;
   }
   const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + openValueEur);
-  const desiredEur = roundMoney2(equityEur * pick.allocationPct);
+  const allocPct = isManual ? pick.allocationPct : getEffectiveAllocationPct(acct);
+  const desiredEur = roundMoney2(equityEur * allocPct);
   const minTradeEur = acct.cashBalanceEur >= 5 ? 5 : acct.cashBalanceEur;
   const targetEur = Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
   const entryPriceEur = pick.quote.priceEur;
@@ -3241,17 +3847,41 @@ function tickSingleAiAccount(
   const accountReturnPct = computeServerAiReturnPct(acct, quotesMap);
   const risk = getServerAiRiskState(acct.strategy, accountReturnPct);
   const tightDropPct = Math.max(0.2, cfg.trailingDropPct * risk.tightStopScale);
+  const allQuotes = Array.from(quotesMap.values());
+  const marketStatus = computeMarketStatus(allQuotes);
   let mutated = false;
 
-  // 1) Evaluate exits on all open positions
+  // 1) Evaluate exits on open positions ONLY when that stock's real exchange is REGULAR open
   for (const pos of [...acct.openPositions]) {
     const q = quotesMap.get(pos.symbol);
     if (!q || q.priceEur <= 0) continue;
+    if (!isQuoteRegularMarketOpen(q, marketStatus)) continue;
+
     const live = q.priceEur;
+    const isManual = pos.notes?.startsWith('MANUAL:');
     const peak = Math.max(pos.peakPriceEur || pos.entryPriceEur, live, pos.entryPriceEur);
     if (peak !== pos.peakPriceEur) {
       pos.peakPriceEur = peak;
       mutated = true;
+    }
+
+    const holdMs = Math.max(0, now - pos.createdAtMs);
+    const pnlPct = pos.entryPriceEur > 0 ? ((live - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const peakGainPct = pos.entryPriceEur > 0 ? ((peak - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const pullbackFromPeakPct = peak > 0 ? ((peak - live) / peak) * 100 : 0;
+
+    // Manual trades keep the user's own target/stop rules untouched (AI 5% rule is strictly for AI trades)
+    if (isManual) {
+      if (pos.target1Eur > 0 && live >= pos.target1Eur) {
+        executeServerAiClose(acct, pos, live, `Manual target hit (+${pnlPct.toFixed(2)}%)`);
+        mutated = true;
+        continue;
+      }
+      if (pos.stopLossEur > 0 && live <= pos.stopLossEur) {
+        executeServerAiClose(acct, pos, live, `Manual stop-loss hit (${pnlPct.toFixed(2)}%)`);
+        mutated = true;
+      }
+      continue;
     }
 
     const hz = evaluateServerHoldHorizon(q);
@@ -3260,100 +3890,114 @@ function tickSingleAiAccount(
       pos.holdLabel = hz.label;
       mutated = true;
     }
-    const isHourlyHold = hz.horizon === 'HOLD_1H';
-    const holdMs = Math.max(0, now - pos.createdAtMs);
-    const pnlPct = pos.entryPriceEur > 0 ? ((live - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
-    const peakGainPct = pos.entryPriceEur > 0 ? ((peak - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
-    const pullbackFromPeakPct = peak > 0 ? ((peak - live) / peak) * 100 : 0;
 
-    if (pos.target1Eur > 0 && live >= pos.target1Eur) {
-      executeServerAiClose(acct, pos, live, `Take-profit hit (+${pnlPct.toFixed(2)}%)`);
+    // AI STRICT RULE: NEVER close a profitable trade below +5.0%
+    const effectiveTargetEur = Math.max(pos.target1Eur, roundPrice(pos.entryPriceEur * 1.05));
+    if (effectiveTargetEur > 0 && live >= effectiveTargetEur && pnlPct >= 5.0) {
+      executeServerAiClose(acct, pos, live, `Take-profit target hit (+${pnlPct.toFixed(2)}%)`);
       mutated = true;
       continue;
     }
-    if (q.driverLabel === 'Dilution Risk') {
+
+    // News safety exits only cut LOSING positions — never dump a green trade under +5.0%
+    if (q.driverLabel === 'Dilution Risk' && pnlPct < 0) {
       executeServerAiClose(acct, pos, live, `News dilution exit (${pnlPct.toFixed(1)}%)`);
       mutated = true;
       continue;
     }
-    if (q.newsSentiment === 'Bearish' && q.newsScore <= -15) {
+    if (q.newsSentiment === 'Bearish' && q.newsScore <= -18 && pnlPct < 0) {
       executeServerAiClose(acct, pos, live, `Bearish news exit (${q.newsScore})`);
       mutated = true;
       continue;
     }
+
+    // Hard downside stop-loss (protects capital from larger losses)
     if (pos.stopLossEur > 0 && live <= pos.stopLossEur) {
       executeServerAiClose(acct, pos, live, `Stop-loss cut (${pnlPct.toFixed(2)}%)`);
       mutated = true;
       continue;
     }
-    if (!isHourlyHold) {
-      if (holdMs >= 60_000 && pnlPct >= 0.35 && pullbackFromPeakPct >= 0.15) {
-        executeServerAiClose(acct, pos, live, `Fast scalp profit (${Math.floor(holdMs / 1000)}s · +${pnlPct.toFixed(2)}%)`);
-        mutated = true;
-        continue;
-      }
-      if (holdMs >= 120_000 && pnlPct >= 0.2) {
-        executeServerAiClose(acct, pos, live, `2m scalp bank (+${pnlPct.toFixed(2)}%)`);
-        mutated = true;
-        continue;
-      }
-      if (holdMs >= 180_000 && pnlPct <= -0.1 && pnlPct > -0.6 && q.newsSentiment !== 'Bullish') {
-        executeServerAiClose(acct, pos, live, `Stalled scalp exit (${pnlPct.toFixed(2)}%)`);
-        mutated = true;
-        continue;
-      }
-    }
 
-    const beArm = isHourlyHold ? Math.max(cfg.breakevenArmPct, 0.9) : cfg.breakevenArmPct;
+    // Ratchet profit locks strictly guarantee at least +5.0% locked profit
     let ratchetFloorPct: number | null = null;
-    if (peakGainPct >= 4.0) ratchetFloorPct = isHourlyHold ? 2.8 : 3.1;
-    else if (peakGainPct >= 3.0) ratchetFloorPct = isHourlyHold ? 1.9 : 2.2;
-    else if (peakGainPct >= 2.0) ratchetFloorPct = isHourlyHold ? 1.1 : 1.35;
-    else if (peakGainPct >= 1.2) ratchetFloorPct = isHourlyHold ? 0.5 : 0.65;
-    else if (peakGainPct >= beArm) ratchetFloorPct = cfg.breakevenFloorPct;
+    if (peakGainPct >= 8.0) ratchetFloorPct = 6.5;
+    else if (peakGainPct >= 7.0) ratchetFloorPct = 5.8;
+    else if (peakGainPct >= 6.2) ratchetFloorPct = 5.2;
+    else if (peakGainPct >= 5.5) ratchetFloorPct = 5.0;
 
-    if (ratchetFloorPct !== null && pnlPct <= ratchetFloorPct) {
+    if (ratchetFloorPct !== null && pnlPct <= ratchetFloorPct && pnlPct >= 5.0) {
       executeServerAiClose(
         acct,
         pos,
         live,
-        ratchetFloorPct <= cfg.breakevenFloorPct
-          ? `Breakeven shield exit (+${pnlPct.toFixed(2)}%)`
-          : `Profit ratchet lock (+${pnlPct.toFixed(2)}%)`
+        `Profit lock exit (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`
       );
       mutated = true;
       continue;
     }
 
-    const trailArm = isHourlyHold ? Math.max(cfg.trailingArmPct, 1.6) : cfg.trailingArmPct;
-    const trailDrop = isHourlyHold ? Math.max(tightDropPct, 0.6) : tightDropPct;
-    if (peakGainPct >= trailArm && pullbackFromPeakPct >= trailDrop && pnlPct > 0.15) {
+    // Trailing profit lock strictly >= +5.0%
+    if (peakGainPct >= cfg.trailingArmPct && pullbackFromPeakPct >= tightDropPct && pnlPct >= 5.0) {
       executeServerAiClose(
         acct,
         pos,
         live,
-        `${isHourlyHold ? '1h+ hold' : 'Scalp'} trailing lock (+${pnlPct.toFixed(2)}%)`
+        `Trailing profit lock (+${pnlPct.toFixed(2)}% from peak +${peakGainPct.toFixed(2)}%)`
+      );
+      mutated = true;
+      continue;
+    }
+
+    // Past 2-hour hold: only close once >= +5.0% is reached (never take a smaller profit)
+    if (holdMs >= 7_200_000 && pnlPct >= 5.0) {
+      executeServerAiClose(
+        acct,
+        pos,
+        live,
+        `2h target reached (+${pnlPct.toFixed(2)}%)`
       );
       mutated = true;
     }
   }
 
-  // 2) Keep buying top qualifying stocks up to strategy maxOpenPositions (never stops until Stop AI!)
+  // 2) If all tracked regular markets are closed, pause AI cleanly
+  if (!marketStatus.anyRegularOpen) {
+    const closedMsg = `${marketStatus.label} — AI waiting for market open.`;
+    if (acct.lastStatusMsg !== closedMsg) {
+      acct.lastStatusMsg = closedMsg;
+      acct.stateUpdatedAtMs = now;
+      mutated = true;
+    }
+    return mutated;
+  }
+
+  // 3) Keep buying top qualifying LIVE OPEN-MARKET stocks up to chosen maxOpenPositions (1..10)
+  const maxAllowed = getEffectiveMaxOpenPositions(acct);
   if (
     now - acct.lastBuyAtMs >= cfg.buyCooldownMs &&
-    acct.openPositions.length < cfg.maxOpenPositions &&
+    acct.openPositions.length < maxAllowed &&
     acct.cashBalanceEur >= 2
   ) {
     const held = new Set(acct.openPositions.map((p) => p.symbol));
     const updatedReturn = computeServerAiReturnPct(acct, quotesMap);
-    const ranked = Array.from(quotesMap.values())
-      .filter((q) => q.priceEur > 0.05 && q.priceEur <= 20 && !held.has(q.symbol))
+    const ranked = allQuotes
+      .filter(
+        (q) =>
+          q.priceEur > 0.05 &&
+          q.priceEur <= 20 &&
+          !held.has(q.symbol) &&
+          isQuoteRegularMarketOpen(q, marketStatus)
+      )
       .map((q) => scoreQuoteForServerAi(q, acct.strategy, updatedReturn))
       .sort((a, b) => b.score - a.score);
     const topBuy = ranked.find((p) => p.side === 'BUY');
     if (topBuy && executeServerAiBuy(acct, topBuy, false)) {
       mutated = true;
     }
+  }
+
+  if (mutated) {
+    acct.stateUpdatedAtMs = now;
   }
 
   return mutated;
@@ -3395,16 +4039,34 @@ async function runAllActiveServerAiTicks(targetAccountKey?: string): Promise<num
   }
 }
 
+function isAiAccountBrandNew(acct: ServerAiAccountState): boolean {
+  return (
+    acct.totalTicks === 0 &&
+    acct.tradesCount === 0 &&
+    acct.openPositions.length === 0 &&
+    acct.closedPositions.length === 0 &&
+    acct.logs.length === 0 &&
+    !acct.enabled &&
+    acct.stoppedAtMs === null &&
+    acct.startingBalanceEur === 100 &&
+    acct.cashBalanceEur === 100 &&
+    getEffectiveMaxOpenPositions(acct) === 10
+  );
+}
+
 function serializeAiState(acct: ServerAiAccountState) {
   loadAiStateFromDisk();
   let activeBackgroundCount = 0;
   for (const a of aiAccounts.values()) {
     if (a.enabled) activeBackgroundCount += 1;
   }
+  const cachedQuotes = Array.from(quoteCache.values()).map((c) => c.quote);
+  const marketStatus = computeMarketStatus(cachedQuotes);
   return {
     scope: 'user',
     enabled: acct.enabled,
     strategy: acct.strategy,
+    maxOpenPositions: getEffectiveMaxOpenPositions(acct),
     startingBalanceEur: acct.startingBalanceEur,
     cashBalanceEur: acct.cashBalanceEur,
     realizedPnlEur: acct.realizedPnlEur,
@@ -3422,6 +4084,20 @@ function serializeAiState(acct: ServerAiAccountState) {
     logs: acct.logs,
     serverContinuousLoop: !process.env.VERCEL,
     activeBackgroundCount,
+    isFreshAccount: isAiAccountBrandNew(acct),
+    marketStatus,
+    intelStatus: {
+      totalScans: newsFeedStatus.totalScans,
+      lastScanAtMs: newsFeedStatus.lastScanAtMs,
+      lastSource: newsFeedStatus.lastSource,
+      lastCategory: newsFeedStatus.lastCategory,
+      lastHeadline: newsFeedStatus.lastHeadline,
+      headlinesIndexed: newsFeedStatus.headlinesIndexed,
+      tickersWithNews: liveIntelMap.size,
+      sourcesActive: newsFeedStatus.sourcesActive,
+      macroMood: newsFeedStatus.macroMood,
+      macroScore: newsFeedStatus.macroScore,
+    },
   };
 }
 
@@ -3473,9 +4149,13 @@ app.get('/api/ai/state', createRateLimiter('ai-read', 180, 60_000), async (req, 
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
+    // On persistent servers the 1s background loop owns ticking so GET stays instant and never blocks UI;
+    // on serverless (Vercel) tick inline whenever >= 950ms elapsed.
     if (
       acct.enabled &&
-      (process.env.VERCEL || !acct.lastTickAtMs || Date.now() - acct.lastTickAtMs > 1_000)
+      (process.env.VERCEL
+        ? !acct.lastTickAtMs || Date.now() - acct.lastTickAtMs >= 950
+        : !aiLoopIntervalId && (!acct.lastTickAtMs || Date.now() - acct.lastTickAtMs > 2_500))
     ) {
       await runAllActiveServerAiTicks(acct.accountKey);
     }
@@ -3562,81 +4242,110 @@ function sanitizeHydratedLog(raw: unknown): ServerAiLogEntry | null {
   return out;
 }
 
-app.post('/api/ai/hydrate', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+function tryHydrateAccountFromSnapshot(
+  acct: ServerAiAccountState,
+  rawSnap: unknown,
+  allowOnlyIfBrandNew = false
+): boolean {
+  if (!rawSnap || typeof rawSnap !== 'object') return false;
+  const snap = rawSnap as Record<string, unknown>;
+
+  const snapTotalTicks = Math.max(0, Math.floor(Number(snap.totalTicks) || 0));
+  const snapTradesCount = Math.max(0, Math.floor(Number(snap.tradesCount) || 0));
+  const snapUpdatedAt = Number.isFinite(Number(snap.stateUpdatedAtMs)) ? Number(snap.stateUpdatedAtMs) : 0;
+  const snapStartBal = Number(snap.startingBalanceEur);
+  const snapCashBal = Number(snap.cashBalanceEur);
+  const snapOpen = Array.isArray(snap.openPositions)
+    ? snap.openPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 20)
+    : [];
+  const snapClosed = Array.isArray(snap.closedPositions)
+    ? snap.closedPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 50)
+    : [];
+  const snapLogs = Array.isArray(snap.logs)
+    ? snap.logs.map(sanitizeHydratedLog).filter((l): l is ServerAiLogEntry => l !== null).slice(0, 30)
+    : [];
+
+  const serverIsBrandNew = isAiAccountBrandNew(acct);
+  const snapHasHistory =
+    snapTotalTicks > 0 ||
+    snapTradesCount > 0 ||
+    snapOpen.length > 0 ||
+    snapClosed.length > 0 ||
+    snapLogs.length > 0 ||
+    Boolean(snap.enabled) ||
+    (Number.isFinite(snap.stoppedAtMs) && Number(snap.stoppedAtMs) > 0) ||
+    (Number.isFinite(snapStartBal) && snapStartBal !== 100) ||
+    (Number.isFinite(snapCashBal) && snapCashBal !== 100) ||
+    (snap.maxOpenPositions !== undefined && sanitizeMaxOpenPositions(snap.maxOpenPositions) !== 10);
+
+  const serverUpdatedAt = acct.stateUpdatedAtMs ?? acct.lastTickAtMs ?? acct.createdAtMs;
+  const snapIsStrictlyNewer =
+    !allowOnlyIfBrandNew &&
+    snapUpdatedAt > serverUpdatedAt &&
+    snapTotalTicks >= acct.totalTicks &&
+    snapTradesCount >= acct.tradesCount;
+
+  if ((serverIsBrandNew && snapHasHistory) || snapIsStrictlyNewer) {
+    const strategy: ServerAiStrategy =
+      typeof snap.strategy === 'string' && VALID_AI_STRATEGIES.has(snap.strategy as ServerAiStrategy)
+        ? (snap.strategy as ServerAiStrategy)
+        : acct.strategy;
+    const startingBalanceEur =
+      Number.isFinite(snapStartBal) && snapStartBal >= 1
+        ? Math.min(10_000_000, roundMoney2(snapStartBal))
+        : 100;
+    const cashBalanceEur =
+      Number.isFinite(snapCashBal) && snapCashBal >= 0
+        ? Math.min(10_000_000, roundMoney2(snapCashBal))
+        : startingBalanceEur;
+    const rawRealized = Number(snap.realizedPnlEur);
+    const realizedPnlEur = Number.isFinite(rawRealized)
+      ? Math.max(-10_000_000, Math.min(10_000_000, roundMoney2(rawRealized)))
+      : 0;
+
+    acct.enabled = Boolean(snap.enabled);
+    acct.strategy = strategy;
+    if (snap.maxOpenPositions !== undefined) {
+      acct.maxOpenPositions = sanitizeMaxOpenPositions(snap.maxOpenPositions);
+    }
+    acct.startingBalanceEur = startingBalanceEur;
+    acct.cashBalanceEur = cashBalanceEur;
+    acct.realizedPnlEur = realizedPnlEur;
+    acct.tradesCount = Math.min(1_000_000, snapTradesCount);
+    acct.winsCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.winsCount) || 0)));
+    acct.lossesCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.lossesCount) || 0)));
+    acct.startedAtMs =
+      snap.startedAtMs !== null && Number.isFinite(Number(snap.startedAtMs))
+        ? Number(snap.startedAtMs)
+        : acct.startedAtMs;
+    acct.stoppedAtMs =
+      snap.stoppedAtMs !== null && Number.isFinite(Number(snap.stoppedAtMs))
+        ? Number(snap.stoppedAtMs)
+        : acct.stoppedAtMs;
+    acct.lastTickAtMs =
+      snap.lastTickAtMs !== null && Number.isFinite(Number(snap.lastTickAtMs))
+        ? Number(snap.lastTickAtMs)
+        : acct.lastTickAtMs;
+    acct.totalTicks = Math.min(100_000_000, snapTotalTicks);
+    acct.stateUpdatedAtMs = snapUpdatedAt || Date.now();
+    acct.lastStatusMsg =
+      typeof snap.lastStatusMsg === 'string' ? snap.lastStatusMsg.slice(0, 300) : acct.lastStatusMsg;
+    acct.openPositions = snapOpen;
+    acct.closedPositions = snapClosed;
+    acct.logs = snapLogs;
+    persistAiStateToDisk();
+    return true;
+  }
+  return false;
+}
+
+app.post('/api/ai/hydrate', createRateLimiter('ai-write', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
     const body = parseJsonBody(req.body);
-    const snap = body.snapshot && typeof body.snapshot === 'object' ? (body.snapshot as Record<string, unknown>) : null;
-    if (!snap) {
-      res.json(serializeAiState(acct));
-      return;
-    }
-
-    const snapTotalTicks = Math.max(0, Math.floor(Number(snap.totalTicks) || 0));
-    const snapTradesCount = Math.max(0, Math.floor(Number(snap.tradesCount) || 0));
-    const snapUpdatedAt = Number.isFinite(Number(snap.stateUpdatedAtMs)) ? Number(snap.stateUpdatedAtMs) : 0;
-    const snapOpen = Array.isArray(snap.openPositions)
-      ? snap.openPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 20)
-      : [];
-    const snapClosed = Array.isArray(snap.closedPositions)
-      ? snap.closedPositions.map(sanitizeHydratedPosition).filter((p): p is ServerAiPosition => p !== null).slice(0, 50)
-      : [];
-    const snapLogs = Array.isArray(snap.logs)
-      ? snap.logs.map(sanitizeHydratedLog).filter((l): l is ServerAiLogEntry => l !== null).slice(0, 30)
-      : [];
-
-    const serverIsBrandNew =
-      acct.totalTicks === 0 &&
-      acct.tradesCount === 0 &&
-      acct.openPositions.length === 0 &&
-      acct.closedPositions.length === 0 &&
-      acct.logs.length === 0 &&
-      !acct.enabled;
-
-    const snapHasHistory =
-      snapTotalTicks > 0 ||
-      snapTradesCount > 0 ||
-      snapOpen.length > 0 ||
-      snapClosed.length > 0 ||
-      snapLogs.length > 0 ||
-      Boolean(snap.enabled);
-
-    const serverUpdatedAt = acct.stateUpdatedAtMs ?? acct.lastTickAtMs ?? acct.createdAtMs;
-    const snapIsStrictlyNewer =
-      snapUpdatedAt > serverUpdatedAt && snapTotalTicks >= acct.totalTicks && snapTradesCount >= acct.tradesCount;
-
-    if ((serverIsBrandNew && snapHasHistory) || snapIsStrictlyNewer) {
-      const strategy: ServerAiStrategy =
-        typeof snap.strategy === 'string' && VALID_AI_STRATEGIES.has(snap.strategy as ServerAiStrategy)
-          ? (snap.strategy as ServerAiStrategy)
-          : acct.strategy;
-      const startingBalanceEur = Math.max(1, Math.min(10_000_000, roundMoney2(Number(snap.startingBalanceEur) || 100)));
-      const cashBalanceEur = Math.max(0, Math.min(10_000_000, roundMoney2(Number(snap.cashBalanceEur) ?? startingBalanceEur)));
-      const realizedPnlEur = Math.max(-10_000_000, Math.min(10_000_000, roundMoney2(Number(snap.realizedPnlEur) || 0)));
-
-      acct.enabled = Boolean(snap.enabled);
-      acct.strategy = strategy;
-      acct.startingBalanceEur = startingBalanceEur;
-      acct.cashBalanceEur = cashBalanceEur;
-      acct.realizedPnlEur = realizedPnlEur;
-      acct.tradesCount = Math.min(1_000_000, snapTradesCount);
-      acct.winsCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.winsCount) || 0)));
-      acct.lossesCount = Math.max(0, Math.min(1_000_000, Math.floor(Number(snap.lossesCount) || 0)));
-      acct.startedAtMs = Number.isFinite(Number(snap.startedAtMs)) ? Number(snap.startedAtMs) : acct.startedAtMs;
-      acct.stoppedAtMs = Number.isFinite(Number(snap.stoppedAtMs)) ? Number(snap.stoppedAtMs) : acct.stoppedAtMs;
-      acct.lastTickAtMs = Number.isFinite(Number(snap.lastTickAtMs)) ? Number(snap.lastTickAtMs) : acct.lastTickAtMs;
-      acct.totalTicks = Math.min(100_000_000, snapTotalTicks);
-      acct.stateUpdatedAtMs = snapUpdatedAt || Date.now();
-      acct.lastStatusMsg =
-        typeof snap.lastStatusMsg === 'string' ? snap.lastStatusMsg.slice(0, 300) : acct.lastStatusMsg;
-      acct.openPositions = snapOpen;
-      acct.closedPositions = snapClosed;
-      acct.logs = snapLogs;
-      persistAiStateToDisk();
-    }
-
+    tryHydrateAccountFromSnapshot(acct, body.snapshot, false);
     res.json(serializeAiState(acct));
   } catch (err) {
     console.error('AI hydrate error:', err);
@@ -3650,26 +4359,66 @@ app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req,
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
     const body = parseJsonBody(req.body);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
     if (typeof body.strategy === 'string' && VALID_AI_STRATEGIES.has(body.strategy as ServerAiStrategy)) {
       acct.strategy = body.strategy as ServerAiStrategy;
     }
+    if (body.maxOpenPositions !== undefined) {
+      acct.maxOpenPositions = sanitizeMaxOpenPositions(body.maxOpenPositions);
+    }
+    const startMarketStatus = computeMarketStatus(Array.from(quoteCache.values()).map((c) => c.quote));
     acct.enabled = true;
     acct.startedAtMs = Date.now();
     acct.stoppedAtMs = null;
     acct.stateUpdatedAtMs = Date.now();
-    acct.lastStatusMsg = 'AI Mode ON — trading your demo account every second until you press Stop AI.';
+    acct.lastStatusMsg = startMarketStatus.anyRegularOpen
+      ? `AI Mode ON — max ${getEffectiveMaxOpenPositions(acct)} stock${getEffectiveMaxOpenPositions(acct) === 1 ? '' : 's'} at once, strict +5%+ target.`
+      : `${startMarketStatus.label} — AI Mode ON (armed, waiting for market open).`;
     pushServerAiLog(acct, {
       action: 'INFO',
       symbol: 'AI',
       priceEur: 0,
-      reason: `Turned AI Mode ON (${SERVER_AI_STRATEGY_CONFIG[acct.strategy].label})`,
+      reason: `Turned AI Mode ON (${SERVER_AI_STRATEGY_CONFIG[acct.strategy].label} · max ${getEffectiveMaxOpenPositions(acct)}${startMarketStatus.anyRegularOpen ? '' : ' · waiting for market open'})`,
     });
     persistAiStateToDisk();
-    await runAllActiveServerAiTicks(acct.accountKey);
+    if (process.env.VERCEL || !aiLoopIntervalId) {
+      await runAllActiveServerAiTicks(acct.accountKey);
+    }
     res.json(serializeAiState(acct));
   } catch (err) {
     console.error('AI start error:', err);
     res.status(500).json({ error: 'Unable to start AI mode.' });
+  }
+});
+
+app.post('/api/ai/refresh', createRateLimiter('ai-write', 60, 60_000), async (req, res) => {
+  try {
+    const ownerId = await resolveAiOwnerId(req, res);
+    if (!ownerId) return;
+    const acct = getOrCreateSingleAccount(ownerId);
+    const body = parseJsonBody(req.body);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
+    await Promise.allSettled([
+      runOneSecondIntelScan(),
+      acct.enabled
+        ? runAllActiveServerAiTicks(acct.accountKey)
+        : acct.openPositions.length > 0
+        ? (async () => {
+            const fx = await getFxRates();
+            await mapWithConcurrency(acct.openPositions.slice(0, 12), 6, (p) => fetchYahooQuote(p.symbol, fx));
+          })()
+        : Promise.resolve(),
+    ]);
+    acct.stateUpdatedAtMs = Math.max(acct.stateUpdatedAtMs ?? 0, Date.now());
+    persistAiStateToDisk();
+    res.json(serializeAiState(acct));
+  } catch (err) {
+    console.error('AI refresh error:', err);
+    res.status(500).json({ error: 'Unable to refresh AI right now.' });
   }
 });
 
@@ -3678,6 +4427,10 @@ app.post('/api/ai/stop', createRateLimiter('ai-write', 30, 60_000), async (req, 
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
+    const body = parseJsonBody(req.body);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
     acct.enabled = false;
     acct.stoppedAtMs = Date.now();
     acct.stateUpdatedAtMs = Date.now();
@@ -3701,18 +4454,35 @@ app.post('/api/ai/strategy', createRateLimiter('ai-write', 30, 60_000), async (r
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
     const body = parseJsonBody(req.body);
-    if (typeof body.strategy !== 'string' || !VALID_AI_STRATEGIES.has(body.strategy as ServerAiStrategy)) {
-      res.status(400).json({ error: 'Invalid strategy.' });
+    const acct = getOrCreateSingleAccount(ownerId);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
+    let updated = false;
+    if (body.strategy !== undefined) {
+      if (typeof body.strategy !== 'string' || !VALID_AI_STRATEGIES.has(body.strategy as ServerAiStrategy)) {
+        res.status(400).json({ error: 'Invalid strategy.' });
+        return;
+      }
+      acct.strategy = body.strategy as ServerAiStrategy;
+      updated = true;
+    }
+    if (body.maxOpenPositions !== undefined) {
+      const nextMax = sanitizeMaxOpenPositions(body.maxOpenPositions);
+      acct.maxOpenPositions = nextMax;
+      acct.lastStatusMsg = `AI max stocks set to ${nextMax} (${Math.round(100 / nextMax)}% per trade · 5%+ target).`;
+      updated = true;
+    }
+    if (!updated) {
+      res.status(400).json({ error: 'No setting provided.' });
       return;
     }
-    const acct = getOrCreateSingleAccount(ownerId);
-    acct.strategy = body.strategy as ServerAiStrategy;
     acct.stateUpdatedAtMs = Date.now();
     persistAiStateToDisk();
     res.json(serializeAiState(acct));
   } catch (err) {
     console.error('AI strategy error:', err);
-    res.status(500).json({ error: 'Unable to update AI strategy.' });
+    res.status(500).json({ error: 'Unable to update AI settings.' });
   }
 });
 
@@ -3722,6 +4492,9 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
     if (!ownerId) return;
     const acct = getOrCreateSingleAccount(ownerId);
     const body = parseJsonBody(req.body);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
     const requestedSymbol = typeof body.symbol === 'string' ? sanitizeSymbol(body.symbol) : '';
     const isManualOrder = body.manual === true;
     const quotesMap = await collectLiveMarketQuotesMap(
@@ -3781,6 +4554,7 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
       };
       acct.openPositions = [pos, ...acct.openPositions];
       acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
+      acct.stateUpdatedAtMs = now;
       acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
       pushServerAiLog(acct, {
         action: 'BUY',
@@ -3794,11 +4568,18 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
       return;
     }
 
+    const buyMarketStatus = computeMarketStatus(Array.from(quotesMap.values()));
     let candidate: ServerAiScoredPick | undefined;
     if (requestedSymbol) {
       const q = quotesMap.get(requestedSymbol);
       if (!q || q.priceEur <= 0) {
         res.status(404).json({ error: `Live quote for ${requestedSymbol} not found.` });
+        return;
+      }
+      if (!isQuoteRegularMarketOpen(q, buyMarketStatus)) {
+        res.status(409).json({
+          error: `Market is closed for ${requestedSymbol} (${buyMarketStatus.label}). AI only buys while the market is open.`,
+        });
         return;
       }
       if (acct.openPositions.some((p) => p.symbol === requestedSymbol)) {
@@ -3807,16 +4588,28 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
       }
       candidate = scoreQuoteForServerAi(q, acct.strategy, accountReturnPct);
     } else {
+      if (!buyMarketStatus.anyRegularOpen) {
+        res.status(409).json({
+          error: `${buyMarketStatus.label} — AI only buys while the market is open. ${buyMarketStatus.nextOpenText}`,
+        });
+        return;
+      }
       const held = new Set(acct.openPositions.map((p) => p.symbol));
       candidate = Array.from(quotesMap.values())
-        .filter((q) => q.priceEur > 0.05 && q.priceEur <= 20 && !held.has(q.symbol))
+        .filter(
+          (q) =>
+            q.priceEur > 0.05 &&
+            q.priceEur <= 20 &&
+            !held.has(q.symbol) &&
+            isQuoteRegularMarketOpen(q, buyMarketStatus)
+        )
         .map((q) => scoreQuoteForServerAi(q, acct.strategy, accountReturnPct))
         .sort((a, b) => b.score - a.score)
         .find((p) => p.side !== 'AVOID');
     }
 
     if (!candidate) {
-      res.status(409).json({ error: 'No fresh non-bearish stock available right now.' });
+      res.status(409).json({ error: 'No fresh open-market non-bearish stock available right now.' });
       return;
     }
     if (!executeServerAiBuy(acct, candidate, true)) {
@@ -3842,6 +4635,9 @@ app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req,
       return;
     }
     const acct = getOrCreateSingleAccount(ownerId);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
     const pos = acct.openPositions.find((p) => p.id === positionId);
     if (!pos) {
       res.status(404).json({ error: 'Open position not found.' });
@@ -3849,6 +4645,20 @@ app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req,
     }
     const fx = await getFxRates();
     const liveQuote = await fetchYahooQuote(pos.symbol, fx);
+    const isManualPos = Boolean(pos.notes?.startsWith('MANUAL:'));
+    if (!isManualPos) {
+      const closeStatus = computeMarketStatus([
+        ...(liveQuote ? [liveQuote] : []),
+        ...Array.from(quoteCache.values()).map((c) => c.quote),
+      ]);
+      const quoteForCheck = liveQuote ?? ({ symbol: pos.symbol, region: pos.symbol.includes('.') ? 'EU' : 'US', marketState: 'UNKNOWN' } as StockQuoteServer);
+      if (!isQuoteRegularMarketOpen(quoteForCheck, closeStatus)) {
+        res.status(409).json({
+          error: `Market is closed for ${pos.symbol} (${closeStatus.label}). AI positions cannot be sold while the market is closed.`,
+        });
+        return;
+      }
+    }
     const exitPriceEur = liveQuote?.priceEur ?? pos.entryPriceEur;
     executeServerAiClose(acct, pos, exitPriceEur, 'Manual close by user');
     persistAiStateToDisk();
@@ -3872,24 +4682,26 @@ app.post('/api/ai/reset', createRateLimiter('ai-write', 20, 60_000), async (req,
     const resetHistory = Boolean(body.resetHistory);
     const cleanBalance = roundMoney2(rawBalance);
     const acct = getOrCreateSingleAccount(ownerId);
+    if (body.snapshot) {
+      tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
+    }
 
     if (resetHistory) {
+      acct.enabled = false;
+      acct.startedAtMs = null;
+      acct.stoppedAtMs = Date.now();
       acct.startingBalanceEur = cleanBalance;
       acct.cashBalanceEur = cleanBalance;
       acct.realizedPnlEur = 0;
       acct.tradesCount = 0;
       acct.winsCount = 0;
       acct.lossesCount = 0;
+      acct.totalTicks = 0;
+      acct.lastBuyAtMs = 0;
       acct.openPositions = [];
       acct.closedPositions = [];
-      acct.lastStatusMsg = `Demo balance reset to €${cleanBalance.toFixed(2)}.`;
-      pushServerAiLog(acct, {
-        action: 'INFO',
-        symbol: 'ACC',
-        priceEur: 0,
-        amountEur: cleanBalance,
-        reason: `Demo balance reset to €${cleanBalance.toFixed(2)}`,
-      });
+      acct.logs = [];
+      acct.lastStatusMsg = `Demo account restarted — €${cleanBalance.toFixed(2)}, no stocks, no trades.`;
     } else {
       const delta = cleanBalance - acct.startingBalanceEur;
       acct.startingBalanceEur = cleanBalance;
@@ -3925,14 +4737,15 @@ export function startBackgroundIntel() {
   backgroundIntelStarted = true;
   // Defer background enrichment slightly so initial page loads & Vite transforms stay instant
   setTimeout(() => {
+    void runOneSecondIntelScan();
+    setInterval(() => {
+      void runOneSecondIntelScan();
+    }, 1_000);
+
     void refreshLiveNewsIntel();
     setInterval(() => {
       void refreshLiveNewsIntel();
     }, 60_000);
-
-    setInterval(() => {
-      void refreshDirectTickerNewsBatch();
-    }, 20_000);
 
     void refreshAnalystTargets();
     setInterval(() => {
@@ -3943,7 +4756,7 @@ export function startBackgroundIntel() {
     setInterval(() => {
       void refreshShortTermStats();
     }, 45_000);
-  }, 2_000);
+  }, 1_500);
 }
 
 let shutdownFlushBound = false;

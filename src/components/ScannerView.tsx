@@ -1,14 +1,15 @@
 import { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, ExternalLink, RefreshCw, Search, Star } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clock, ExternalLink, RefreshCw, Search, Star } from 'lucide-react';
 import { formatEur } from '../lib/indicators';
 import { safeExternalUrl } from '../lib/pinAuth';
-import type { StockQuote, TimeframeKey } from '../types';
+import type { MarketSessionSummary, StockQuote, TimeframeKey } from '../types';
 
 interface ScannerViewProps {
   quotes: StockQuote[];
   quotesLoading: boolean;
   lastUpdatedAt: number | null;
   maxPriceEur: number;
+  marketStatus?: MarketSessionSummary | null;
   onMaxPriceEurChange: (val: number) => void;
   onRefreshQuotes: () => void;
   onSelectSymbol: (symbol: string) => void;
@@ -16,9 +17,10 @@ interface ScannerViewProps {
   onToggleWatch: (symbol: string) => void;
 }
 
-type SortKey = 'move' | 'priceEur' | 'risk';
+type SortKey = 'upside' | 'score' | 'priceEur' | 'risk';
 type RegionFilter = 'all' | 'US' | 'EU' | 'watch';
 type RiskFilter = 'all' | 'Moderate' | 'High' | 'Extreme';
+type SetupMode = 'buy_now' | 'all';
 
 const TIMEFRAME_OPTIONS: Array<{ key: TimeframeKey; shortLabel: string; longLabel: string }> = [
   { key: '15m', shortLabel: '15m', longLabel: '15 min' },
@@ -39,7 +41,6 @@ const RISK_RANK: Record<StockQuote['riskRating'], number> = {
 function getMoveStat(q: StockQuote, tf: TimeframeKey): { avgPct: number; maxPct: number } | null {
   const fromMap = q.timeframeStats?.[tf];
   if (fromMap) return fromMap;
-  // Backward-compatible fallback while initial 15m candles load
   if (tf === '2h' && q.avg2hMovePct !== null) {
     return { avgPct: q.avg2hMovePct, maxPct: q.max2hMovePct ?? q.avg2hMovePct };
   }
@@ -49,23 +50,116 @@ function getMoveStat(q: StockQuote, tf: TimeframeKey): { avgPct: number; maxPct:
   return null;
 }
 
+interface UpsideSetup {
+  upsidePct: number;
+  targetEur: number;
+  buyScore: number;
+  isEarlyBuy: boolean;
+  entryTag: 'At Dip' | 'Early' | 'Building' | 'Extended';
+  reasonShort: string;
+}
+
+function computeUpsideSetup(q: StockQuote, tf: TimeframeKey): UpsideSetup {
+  const move = getMoveStat(q, tf);
+  const price = Math.max(0.0001, q.priceEur);
+
+  // Remaining structural upside room ABOVE current price (never reward already-pumped highs)
+  const roomResistance = Math.max(0, q.plan.reward1Pct || 0);
+  const roomDayHigh = Math.max(0, q.upsideDayHighPct ?? 0);
+  const room5d = Math.max(0, q.upside5dPct ?? 0);
+  const roomAnalyst = q.analystUpsidePct !== null && q.analystUpsidePct > 0 ? Math.min(q.analystUpsidePct, 45) : 0;
+
+  const isIntraday = tf === '15m' || tf === '30m' || tf === '1h' || tf === '2h';
+  const swingCapacity = move ? Math.max(move.avgPct, move.maxPct * 0.72) : isIntraday ? Math.max(roomResistance * 0.65, 2) : Math.max(roomResistance, room5d * 0.6, 4);
+
+  let rawUpside = 0;
+  if (tf === '15m') rawUpside = Math.min(swingCapacity * 0.95, Math.max(roomResistance * 0.55, roomDayHigh * 0.7, 0.5));
+  else if (tf === '30m') rawUpside = Math.min(swingCapacity * 1.05, Math.max(roomResistance * 0.65, roomDayHigh * 0.85, 0.8));
+  else if (tf === '1h') rawUpside = Math.min(swingCapacity * 1.15, Math.max(roomResistance * 0.8, roomDayHigh, 1.2));
+  else if (tf === '2h') rawUpside = Math.min(Math.max(swingCapacity * 1.2, roomResistance), Math.max(roomResistance, roomDayHigh, room5d * 0.55));
+  else if (tf === '4h') rawUpside = Math.max(roomResistance, Math.min(Math.max(swingCapacity, room5d * 0.75), 25));
+  else if (tf === '1d') rawUpside = Math.max(roomResistance, room5d * 0.85, Math.min(swingCapacity * 1.1, 35));
+  else rawUpside = Math.max(roomResistance, room5d, roomAnalyst * 0.65, Math.min(swingCapacity * 1.2, 45));
+
+  // Penalize stocks that have already spiked hard today — prefer fresh room BEFORE the move
+  if (q.changePct > 6) rawUpside *= 0.55;
+  else if (q.changePct > 4) rawUpside *= 0.78;
+  if (q.plan.nearHigh) rawUpside *= 0.6;
+  if (q.newsSentiment === 'Bearish' || q.driverLabel === 'Dilution Risk') rawUpside = 0;
+
+  const upsidePct = Math.round(Math.max(0, rawUpside) * 10) / 10;
+  const targetEur = price * (1 + upsidePct / 100);
+
+  // Forward-looking buy score (favors dip/early entries with room, bullish news, volume, and NOT extended)
+  let score = q.setupScore || 30;
+  if (q.plan.nearDip) score += 16;
+  else if (q.plan.distanceToDipPct <= 3.5) score += 9;
+  if (q.stage === 'At Dip') score += 14;
+  else if (q.stage === 'Early') score += 10;
+  else if (q.stage === 'Building') score += 4;
+  else if (q.stage === 'Extended') score -= 35;
+
+  if (q.changePct >= -3.5 && q.changePct <= 2.5) score += 10;
+  else if (q.changePct > 5) score -= 22;
+  else if (q.changePct > 8) score -= 38;
+  else if (q.changePct < -7) score -= 18;
+
+  if (q.newsSentiment === 'Bullish') score += Math.min(18, Math.max(8, Math.round(q.newsScore * 0.4)));
+  else if (q.newsSentiment === 'Bearish') score -= 35;
+  if (q.driverLabel === 'Dilution Risk') score -= 50;
+
+  if (q.relVolume >= 1.2) score += Math.min(14, Math.round((q.relVolume - 0.8) * 9));
+  if (q.plan.riskRewardRatio >= 1.6) score += 8;
+  if (upsidePct >= 5) score += 8;
+  if (q.plan.nearHigh) score -= 16;
+
+  const buyScore = Math.max(0, Math.min(100, Math.round(score)));
+  const isAlreadyHigh =
+    q.stage === 'Extended' ||
+    q.changePct > 6.5 ||
+    (q.plan.nearHigh && q.plan.reward1Pct < 2.5);
+  const isRiskyNews = q.driverLabel === 'Dilution Risk' || q.newsSentiment === 'Bearish';
+  const isEarlyBuy = !isAlreadyHigh && !isRiskyNews && upsidePct >= 1.0 && buyScore >= 40;
+
+  let reasonShort = 'Room to move';
+  if (q.driverLabel === 'Dilution Risk') reasonShort = 'Dilution risk';
+  else if (q.newsSentiment === 'Bearish') reasonShort = 'Bearish news';
+  else if (isAlreadyHigh) reasonShort = 'Already ran high';
+  else if (q.plan.nearDip && q.newsSentiment === 'Bullish') reasonShort = 'Dip + bullish news';
+  else if (q.plan.nearDip) reasonShort = 'Near dip entry';
+  else if (q.newsSentiment === 'Bullish') reasonShort = q.driverLabel || 'Bullish catalyst';
+  else if (q.relVolume >= 1.3) reasonShort = `Early volume (${q.relVolume.toFixed(1)}x)`;
+  else if (q.upside5dPct && q.upside5dPct >= 5) reasonShort = `${q.upside5dPct.toFixed(0)}% below 5d high`;
+
+  return {
+    upsidePct,
+    targetEur,
+    buyScore,
+    isEarlyBuy,
+    entryTag: isAlreadyHigh ? 'Extended' : q.stage,
+    reasonShort,
+  };
+}
+
 export function ScannerView({
   quotes,
   quotesLoading,
   lastUpdatedAt,
   maxPriceEur,
+  marketStatus = null,
   onMaxPriceEurChange,
   onRefreshQuotes,
   onSelectSymbol,
   watchlist,
   onToggleWatch,
 }: ScannerViewProps) {
+  const [setupMode, setSetupMode] = useState<SetupMode>('buy_now');
   const [timeframe, setTimeframe] = useState<TimeframeKey>('2h');
   const [searchQuery, setSearchQuery] = useState('');
   const [regionFilter, setRegionFilter] = useState<RegionFilter>('all');
   const [riskFilter, setRiskFilter] = useState<RiskFilter>('all');
   const [minPctInput, setMinPctInput] = useState('');
-  const [sortKey, setSortKey] = useState<SortKey>('move');
+  const [sortKey, setSortKey] = useState<SortKey>('score');
   const [sortDesc, setSortDesc] = useState(true);
 
   const watchSet = useMemo(() => new Set(watchlist), [watchlist]);
@@ -93,18 +187,21 @@ export function ScannerView({
     const query = searchQuery.trim().toLowerCase();
 
     const mapped = quotes.map((q) => {
-      const move = getMoveStat(q, timeframe);
-      return { q, move };
+      const setup = computeUpsideSetup(q, timeframe);
+      return { q, setup };
     });
 
-    const filtered = mapped.filter(({ q, move }) => {
+    const filtered = mapped.filter(({ q, setup }) => {
       if (q.priceEur > maxPriceEur) return false;
       if (regionFilter === 'US' && q.region !== 'US') return false;
       if (regionFilter === 'EU' && q.region !== 'EU') return false;
       if (regionFilter === 'watch' && !watchSet.has(q.symbol)) return false;
       if (riskFilter !== 'all' && q.riskRating !== riskFilter) return false;
-      if (parsedMinPct > 0) {
-        if (!move || move.avgPct < parsedMinPct) return false;
+      if (setupMode === 'buy_now' && regionFilter !== 'watch' && !query && !setup.isEarlyBuy) {
+        return false;
+      }
+      if (parsedMinPct > 0 && setup.upsidePct < parsedMinPct) {
+        return false;
       }
       if (query) {
         return (
@@ -118,9 +215,16 @@ export function ScannerView({
     filtered.sort((a, b) => {
       let av = 0;
       let bv = 0;
-      if (sortKey === 'move') {
-        av = a.move?.avgPct ?? -1;
-        bv = b.move?.avgPct ?? -1;
+      if (sortKey === 'score') {
+        av = a.setup.buyScore;
+        bv = b.setup.buyScore;
+        if (av === bv) {
+          av = a.setup.upsidePct;
+          bv = b.setup.upsidePct;
+        }
+      } else if (sortKey === 'upside') {
+        av = a.setup.upsidePct;
+        bv = b.setup.upsidePct;
       } else if (sortKey === 'risk') {
         av = RISK_RANK[a.q.riskRating];
         bv = RISK_RANK[b.q.riskRating];
@@ -138,6 +242,7 @@ export function ScannerView({
     maxPriceEur,
     regionFilter,
     riskFilter,
+    setupMode,
     parsedMinPct,
     searchQuery,
     sortKey,
@@ -161,7 +266,7 @@ export function ScannerView({
     }
   };
 
-  const hasExtraFilters = riskFilter !== 'all' || parsedMinPct > 0;
+  const hasExtraFilters = riskFilter !== 'all' || parsedMinPct > 0 || setupMode === 'all';
 
   return (
     <div className="mx-auto max-w-[1120px] space-y-5 px-4 py-6 sm:px-6">
@@ -169,10 +274,10 @@ export function ScannerView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="text-2xl font-bold tracking-tight text-white">
-            Stocks Under €{maxPriceEur}
+            {setupMode === 'buy_now' ? `Best Setups to Buy Now (Under €${maxPriceEur})` : `All Stocks Under €${maxPriceEur}`}
           </h1>
           <div className="text-xs text-zinc-400 font-mono tabular-nums">
-            {rows.length} {rows.length === 1 ? 'stock' : 'stocks'} · {tfMeta.longLabel} real move range
+            {rows.length} {rows.length === 1 ? 'setup' : 'setups'} · Estimated upside room in {tfMeta.longLabel} (skips stocks that already spiked)
             {lastUpdatedAt ? ` · ${new Date(lastUpdatedAt).toLocaleTimeString([], { hour12: false })}` : ''}
           </div>
         </div>
@@ -188,10 +293,58 @@ export function ScannerView({
         </button>
       </div>
 
-      {/* Filters: Market, Timeframe (minutes to days), Custom Min %, Risk, Max € */}
+      {marketStatus && !marketStatus.anyRegularOpen && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-start justify-between gap-2 rounded-lg border px-4 py-3 text-xs ${
+            marketStatus.anyOpen
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : 'border-red-500/40 bg-red-500/10 text-red-200'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            <Clock className="h-4 w-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-white">
+                {marketStatus.label} — Showing last official close
+              </div>
+              <div className="text-[11px] opacity-90">{marketStatus.detail}</div>
+            </div>
+          </div>
+          {marketStatus.nextOpenText && (
+            <div className="font-mono text-[11px] opacity-90 sm:whitespace-nowrap">
+              {marketStatus.nextOpenText}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Filters: Buy Now vs All, Market, Target Timeframe, Target Upside %, Risk, Max € */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
+            {/* Buy Now vs All */}
+            <div className="inline-flex items-center rounded-md border border-zinc-800 bg-[#111113] p-0.5">
+              <button
+                type="button"
+                onClick={() => setSetupMode('buy_now')}
+                className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  setupMode === 'buy_now' ? 'bg-emerald-500 text-black font-semibold' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Buy Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setSetupMode('all')}
+                className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  setupMode === 'all' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                All
+              </button>
+            </div>
+
             {/* Market */}
             <div className="inline-flex items-center rounded-md border border-zinc-800 bg-[#111113] p-0.5">
               {(
@@ -246,9 +399,9 @@ export function ScannerView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Custom ANY % input */}
+          {/* Custom target upside % input */}
           <label className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111113] px-2.5 py-1 text-xs text-zinc-400">
-            <span className="whitespace-nowrap">Min %</span>
+            <span className="whitespace-nowrap">Target %</span>
             <input
               type="number"
               min={0}
@@ -257,7 +410,7 @@ export function ScannerView({
               value={minPctInput}
               onChange={(e) => setMinPctInput(e.target.value)}
               placeholder="Any %"
-              aria-label="Minimum move percentage"
+              aria-label="Minimum estimated upside percentage"
               className="w-16 bg-transparent font-mono text-xs text-white placeholder:text-zinc-500 focus:outline-none"
             />
           </label>
@@ -295,6 +448,7 @@ export function ScannerView({
               onClick={() => {
                 setRiskFilter('all');
                 setMinPctInput('');
+                setSetupMode('buy_now');
               }}
               className="text-xs text-zinc-400 hover:text-white underline underline-offset-2 px-1"
             >
@@ -304,13 +458,13 @@ export function ScannerView({
         </div>
       </div>
 
-      {/* Simple 6-Column Table */}
+      {/* Setup Scanner Table */}
       <div className="overflow-x-auto rounded-lg border border-zinc-800 bg-[#111113]">
-        <table className="w-full min-w-[680px] border-collapse text-left">
+        <table className="w-full min-w-[700px] border-collapse text-left">
           <thead>
             <tr className="border-b border-zinc-800 text-[11px] font-medium text-zinc-400">
               <th className="py-3.5 pl-4 pr-2 w-10" aria-label="Save stock" />
-              <th className="py-3.5 px-3">Stock</th>
+              <th className="py-3.5 px-3">Stock &amp; Entry Setup</th>
               <th className="py-3.5 px-3">Market</th>
               <th className="py-3.5 px-3 text-right">
                 <SortHeader
@@ -330,13 +484,20 @@ export function ScannerView({
               </th>
               <th className="py-3.5 px-3 text-right">
                 <SortHeader
-                  label="Expected Move"
-                  active={sortKey === 'move'}
+                  label={`Est. Upside (${tfMeta.shortLabel})`}
+                  active={sortKey === 'upside'}
                   desc={sortDesc}
-                  onClick={() => handleSort('move')}
+                  onClick={() => handleSort('upside')}
                 />
               </th>
-              <th className="py-3.5 pl-3 pr-4 text-right">Timeframe</th>
+              <th className="py-3.5 pl-3 pr-4 text-right">
+                <SortHeader
+                  label="Setup Score"
+                  active={sortKey === 'score'}
+                  desc={sortDesc}
+                  onClick={() => handleSort('score')}
+                />
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-800/70 text-sm">
@@ -353,20 +514,19 @@ export function ScannerView({
                 <td colSpan={7} className="px-4 py-12 text-center text-sm text-zinc-400 space-y-2">
                   <div>
                     {parsedMinPct > 0
-                      ? `No ${regionFilter === 'EU' ? 'EU ' : regionFilter === 'US' ? 'US ' : ''}stocks actually moved ${parsedMinPct}%+ on average in ${tfMeta.longLabel} recently.`
-                      : `No ${regionFilter === 'EU' ? 'EU ' : regionFilter === 'US' ? 'US ' : ''}stocks match these filters right now.`}
+                      ? `No early-entry ${regionFilter === 'EU' ? 'EU ' : regionFilter === 'US' ? 'US ' : ''}setups have ${parsedMinPct}%+ estimated upside room in ${tfMeta.longLabel} right now.`
+                      : `No early-entry ${regionFilter === 'EU' ? 'EU ' : regionFilter === 'US' ? 'US ' : ''}setups match these filters right now.`}
                   </div>
-                  {parsedMinPct > 0 && (
-                    <div className="text-xs text-zinc-500">
-                      Try a longer timeframe (like 1d or 2d) or enter a lower Min %.
-                    </div>
-                  )}
+                  <div className="text-xs text-zinc-500">
+                    Try a longer timeframe (like 1d or 2d), a lower Target %, or switch to All.
+                  </div>
                   {hasExtraFilters && (
                     <button
                       type="button"
                       onClick={() => {
                         setRiskFilter('all');
                         setMinPctInput('');
+                        setSetupMode('buy_now');
                       }}
                       className="mt-1 inline-flex items-center rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-white hover:border-zinc-500 transition-colors"
                     >
@@ -376,7 +536,7 @@ export function ScannerView({
                 </td>
               </tr>
             ) : (
-              rows.map(({ q, move }) => {
+              rows.map(({ q, setup }) => {
                 const isWatched = watchSet.has(q.symbol);
                 const todayUp = q.changePct >= 0;
                 const riskColor =
@@ -385,6 +545,14 @@ export function ScannerView({
                     : q.riskRating === 'High'
                     ? 'text-amber-400 font-medium'
                     : 'text-emerald-400 font-medium';
+                const stageBadgeClass =
+                  setup.entryTag === 'At Dip'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : setup.entryTag === 'Early'
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : setup.entryTag === 'Building'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-zinc-800 text-zinc-400';
 
                 return (
                   <tr
@@ -409,43 +577,46 @@ export function ScannerView({
                     </td>
 
                     {/* Stock */}
-                    <td className="py-3.5 px-3 max-w-[300px]">
-                      <div className="flex items-baseline gap-2">
+                    <td className="py-3.5 px-3 max-w-[320px]">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-sm font-bold text-white">{q.symbol}</span>
-                        <span className="truncate text-xs text-zinc-400">{q.name}</span>
+                        <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${stageBadgeClass}`}>
+                          {setup.entryTag}
+                        </span>
+                        <span className="truncate text-xs text-zinc-400 max-w-[160px]">{q.name}</span>
                       </div>
-                      {q.topHeadline && (
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] truncate">
-                          <span
-                            className={`shrink-0 font-medium ${
-                              q.newsSentiment === 'Bullish'
-                                ? 'text-emerald-400'
-                                : q.newsSentiment === 'Bearish'
-                                ? 'text-red-400'
-                                : 'text-zinc-400'
-                            }`}
-                          >
-                            {q.driverLabel || 'News'}:
-                          </span>
-                          {(() => {
-                            const safeUrl = safeExternalUrl(q.topHeadlineUrl);
-                            return safeUrl ? (
-                              <a
-                                href={safeUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-1 truncate text-zinc-400 hover:text-white hover:underline"
-                              >
-                                <span className="truncate">{q.topHeadline}</span>
-                                <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-                              </a>
-                            ) : (
-                              <span className="truncate text-zinc-400">{q.topHeadline}</span>
-                            );
-                          })()}
-                        </div>
-                      )}
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] truncate text-zinc-400">
+                        <span
+                          className={`shrink-0 font-medium ${
+                            setup.entryTag === 'Extended'
+                              ? 'text-amber-300'
+                              : q.newsSentiment === 'Bullish'
+                              ? 'text-emerald-400'
+                              : q.newsSentiment === 'Bearish'
+                              ? 'text-red-400'
+                              : 'text-zinc-300'
+                          }`}
+                        >
+                          {setup.reasonShort}
+                        </span>
+                        {q.topHeadline && (() => {
+                          const safeUrl = safeExternalUrl(q.topHeadlineUrl);
+                          return safeUrl ? (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 truncate text-zinc-500 hover:text-white hover:underline"
+                            >
+                              <span className="truncate">· {q.topHeadline}</span>
+                              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                            </a>
+                          ) : (
+                            <span className="truncate text-zinc-500">· {q.topHeadline}</span>
+                          );
+                        })()}
+                      </div>
                     </td>
 
                     {/* Market */}
@@ -467,19 +638,19 @@ export function ScannerView({
                       {q.riskRating}
                     </td>
 
-                    {/* Expected Move (Real Measured Swing) */}
+                    {/* Estimated Remaining Upside to Target */}
                     <td className="py-3.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                      {move ? (
+                      {setup.upsidePct > 0 ? (
                         <>
                           <div
                             className={`font-bold ${
-                              move.avgPct >= 10 ? 'text-emerald-400' : 'text-zinc-100'
+                              setup.upsidePct >= 5 ? 'text-emerald-400' : 'text-zinc-100'
                             }`}
                           >
-                            ±{move.avgPct.toFixed(1)}%
+                            +{setup.upsidePct.toFixed(1)}%
                           </div>
                           <div className="text-[11px] font-sans text-zinc-400">
-                            max {move.maxPct.toFixed(1)}%
+                            to {formatEur(setup.targetEur)}
                           </div>
                         </>
                       ) : (
@@ -487,9 +658,22 @@ export function ScannerView({
                       )}
                     </td>
 
-                    {/* Timeframe */}
-                    <td className="py-3.5 pl-3 pr-4 text-right font-mono text-xs text-zinc-300 whitespace-nowrap">
-                      {tfMeta.longLabel}
+                    {/* Buy Setup Score */}
+                    <td className="py-3.5 pl-3 pr-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      <div
+                        className={`text-xs font-bold ${
+                          setup.buyScore >= 70
+                            ? 'text-emerald-400'
+                            : setup.buyScore >= 50
+                            ? 'text-sky-300'
+                            : 'text-zinc-400'
+                        }`}
+                      >
+                        {setup.buyScore}/100
+                      </div>
+                      <div className="text-[10px] font-sans text-zinc-500">
+                        {tfMeta.shortLabel}
+                      </div>
                     </td>
                   </tr>
                 );

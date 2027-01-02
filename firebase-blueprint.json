@@ -255,6 +255,10 @@
           "description": "Selected AI trading strategy.",
           "enum": ["scalp5", "conservative", "balanced", "aggressive"]
         },
+        "maxOpenPositions": {
+          "type": "number",
+          "description": "Maximum number of stocks the AI may hold at the same time (1 to 10)."
+        },
         "startingBalanceEur": {
           "type": "number",
           "description": "Starting demo balance in EUR."

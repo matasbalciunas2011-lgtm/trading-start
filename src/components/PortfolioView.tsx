@@ -48,6 +48,8 @@ export function PortfolioView({
   const [allChartsLimit, setAllChartsLimit] = useState(12);
 
   const aiStrategyCfg = AI_STRATEGY_CONFIG[aiStrategy];
+  const maxOpenPositions = Math.max(1, Math.min(10, Math.round(serverAiState?.maxOpenPositions ?? 10)));
+  const perTradeAllocationPct = 1 / maxOpenPositions;
   const openServerPositions = serverAiState?.openPositions ?? [];
 
   const stats = useMemo(() => {
@@ -303,7 +305,7 @@ export function PortfolioView({
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {topAiPicks.map((pick) => {
                       const heldPos = openServerPositions.find((p) => p.symbol === pick.quote.symbol) ?? null;
-                      const buyAmt = calcBuyAmount(pick.allocationPct);
+                      const buyAmt = calcBuyAmount(perTradeAllocationPct);
                       return (
                         <MiniLiveChart
                           key={pick.quote.symbol}
@@ -330,7 +332,7 @@ export function PortfolioView({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredAllQuotes.slice(0, allChartsLimit).map((q) => {
                   const heldPos = openServerPositions.find((p) => p.symbol === q.symbol) ?? null;
-                  const buyAmt = calcBuyAmount(aiStrategyCfg.allocationPct);
+                  const buyAmt = calcBuyAmount(perTradeAllocationPct);
                   return (
                     <MiniLiveChart
                       key={q.symbol}

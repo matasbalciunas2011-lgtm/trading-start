@@ -123,7 +123,7 @@ service cloud.firestore {
           'logs', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'enabled', 'strategy', 'startingBalanceEur', 'cashBalanceEur',
+          'ownerId', 'enabled', 'strategy', 'maxOpenPositions', 'startingBalanceEur', 'cashBalanceEur',
           'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
           'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
           'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions', 'closedPositions',
@@ -133,6 +133,7 @@ service cloud.firestore {
         && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.enabled is bool
         && data.strategy in ['scalp5', 'conservative', 'balanced', 'aggressive']
+        && (!('maxOpenPositions' in data) || (data.maxOpenPositions is number && data.maxOpenPositions >= 1 && data.maxOpenPositions <= 10))
         && data.startingBalanceEur is number && data.startingBalanceEur >= 1 && data.startingBalanceEur <= 10000000
         && data.cashBalanceEur is number && data.cashBalanceEur >= 0 && data.cashBalanceEur <= 10000000
         && data.realizedPnlEur is number && data.realizedPnlEur >= -10000000 && data.realizedPnlEur <= 10000000
@@ -207,7 +208,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'enabled', 'strategy', 'startingBalanceEur', 'cashBalanceEur',
+          'enabled', 'strategy', 'maxOpenPositions', 'startingBalanceEur', 'cashBalanceEur',
           'realizedPnlEur', 'tradesCount', 'winsCount', 'lossesCount',
           'startedAtMs', 'stoppedAtMs', 'lastTickAtMs', 'totalTicks',
           'stateUpdatedAtMs', 'lastStatusMsg', 'openPositions',

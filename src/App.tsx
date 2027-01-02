@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { BellRing, X } from 'lucide-react';
+import { BellRing, Bot, Check, Copy, X } from 'lucide-react';
 import {
   auth,
   reloadCurrentUser,
@@ -58,7 +58,9 @@ import type {
   AlertRuleRecord,
   AppTab,
   DemoAccountRecord,
+  MarketSessionSummary,
   PositionRecord,
+  ServerAiPosition,
   ServerAiState,
   StockQuote,
   TriggeredAlertEvent,
@@ -100,6 +102,7 @@ function BaltTradingApp() {
   const [quotes, setQuotes] = useState<StockQuote[]>([]);
   const [quotesLoading, setQuotesLoading] = useState(true);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [marketStatus, setMarketStatus] = useState<MarketSessionSummary | null>(null);
 
   const quotesInFlightRef = useRef(false);
   const quotesMapRef = useRef<Map<string, StockQuote>>(new Map());
@@ -131,10 +134,16 @@ function BaltTradingApp() {
   const aiEnabled = Boolean(serverAiState?.enabled);
   const activeUserUidRef = useRef<string | null>(null);
   const hydratedUidRef = useRef<string | null>(null);
+  const cloudLoadConfirmedRef = useRef<boolean>(false);
+  const aiPollInFlightRef = useRef<boolean>(false);
+  const aiActionEpochRef = useRef<number>(0);
   const serverAiStateRef = useRef<ServerAiState | null>(null);
   const lastAiSaveSigRef = useRef<string>('');
   const lastAiSaveAtRef = useRef<number>(0);
   const aiSaveInFlightRef = useRef<boolean>(false);
+  const seenAiBuyIdsRef = useRef<Set<string> | null>(null);
+  const [aiBuyPopup, setAiBuyPopup] = useState<ServerAiPosition | null>(null);
+  const [aiBuyPopupCopied, setAiBuyPopupCopied] = useState(false);
 
   useEffect(() => {
     setFirebaseIdTokenGetter(async () => {
@@ -167,9 +176,15 @@ function BaltTradingApp() {
     setSyncError(null);
     activeUserUidRef.current = user?.uid ?? null;
     hydratedUidRef.current = null;
+    cloudLoadConfirmedRef.current = false;
+    aiPollInFlightRef.current = false;
+    aiActionEpochRef.current += 1;
     lastAiSaveSigRef.current = '';
     lastAiSaveAtRef.current = 0;
     serverAiStateRef.current = null;
+    seenAiBuyIdsRef.current = null;
+    setAiBuyPopup(null);
+    setAiBuyPopupCopied(false);
     setServerAiState(null);
     setAiError(null);
     if (!user) {
@@ -287,6 +302,9 @@ function BaltTradingApp() {
           quotesMapRef.current = nextMap;
           setQuotes(data.quotes);
         }
+        if (data.marketStatus && typeof data.marketStatus.label === 'string') {
+          setMarketStatus(data.marketStatus as MarketSessionSummary);
+        }
         setLastUpdatedAt(Date.now());
       } catch {
         // silent retry on next tick
@@ -298,13 +316,13 @@ function BaltTradingApp() {
     [maxPriceEur, pinUnlocked]
   );
 
-  // Full-market discovery refresh every 3 seconds (active tickers still stream live every 1s via SSE)
+  // Full-market discovery refresh every 1 second (active tickers also stream live every 1s via SSE)
   useEffect(() => {
     if (!pinUnlocked) return;
     void fetchQuotes(quotesMapRef.current.size > 0);
     const id = window.setInterval(() => {
       void fetchQuotes(true);
-    }, 3000);
+    }, 1000);
     return () => window.clearInterval(id);
   }, [fetchQuotes, pinUnlocked]);
 
@@ -426,14 +444,79 @@ function BaltTradingApp() {
     return () => window.clearTimeout(id);
   }, [activeToast]);
 
+  useEffect(() => {
+    if (!aiBuyPopup) return;
+    const id = window.setTimeout(() => {
+      setAiBuyPopup(null);
+      setAiBuyPopupCopied(false);
+    }, 18_000);
+    return () => window.clearTimeout(id);
+  }, [aiBuyPopup]);
+
+  const handleCopyPopupTrade = useCallback(async (pos: ServerAiPosition) => {
+    const targetPct =
+      pos.entryPriceEur > 0 ? ((pos.target1Eur - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const stopPct =
+      pos.entryPriceEur > 0 ? ((pos.stopLossEur - pos.entryPriceEur) / pos.entryPriceEur) * 100 : 0;
+    const text = `BUY ${pos.symbol} @ ${formatEur(pos.entryPriceEur)} | Size: ${formatEur(
+      pos.shares * pos.entryPriceEur
+    )} (${pos.shares} sh) | Stop: ${formatEur(pos.stopLossEur)} (${stopPct.toFixed(1)}%) | Target: ${formatEur(
+      pos.target1Eur
+    )} (+${targetPct.toFixed(1)}%) | Hold: up to 2h`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setAiBuyPopupCopied(true);
+      window.setTimeout(() => setAiBuyPopupCopied(false), 2000);
+    } catch {
+      // ignore clipboard restriction
+    }
+  }, []);
+
+  const hasAiAccountHistory = useCallback((st: Partial<ServerAiState> | null | undefined): boolean => {
+    if (!st) return false;
+    return (
+      (st.totalTicks ?? 0) > 0 ||
+      (st.tradesCount ?? 0) > 0 ||
+      (st.openPositions?.length ?? 0) > 0 ||
+      (st.closedPositions?.length ?? 0) > 0 ||
+      (st.logs?.length ?? 0) > 0 ||
+      Boolean(st.enabled) ||
+      (typeof st.stoppedAtMs === 'number' && st.stoppedAtMs > 0) ||
+      (typeof st.startingBalanceEur === 'number' && st.startingBalanceEur !== 100) ||
+      (typeof st.cashBalanceEur === 'number' && st.cashBalanceEur !== 100) ||
+      (typeof st.maxOpenPositions === 'number' && st.maxOpenPositions !== 10)
+    );
+  }, []);
+
   const flushAiStateToCloud = useCallback(async () => {
     const uid = activeUserUidRef.current;
     const st = serverAiStateRef.current;
-    if (!uid || !st || !emailVerifiedState) return;
+    const verified = Boolean(auth.currentUser?.emailVerified) || emailVerifiedState;
+    if (!uid || !st || !verified) return;
+    if (!cloudLoadConfirmedRef.current && !hasAiAccountHistory(st)) return;
+    if (st.isFreshAccount && !hasAiAccountHistory(st)) return;
     await saveAiStateToFirestore(uid, st).catch(() => {
       // non-fatal on rapid exit
     });
-  }, [emailVerifiedState]);
+  }, [emailVerifiedState, hasAiAccountHistory]);
+
+  useEffect(() => {
+    if (!pinUnlocked || !authReady || !user) return;
+    const handleHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushAiStateToCloud();
+      }
+    };
+    const handlePageHide = () => {
+      void flushAiStateToCloud();
+    };
+    document.addEventListener('visibilitychange', handleHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleHide);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [pinUnlocked, authReady, user, flushAiStateToCloud]);
 
   const handleSignOut = async () => {
     // Save latest AI trades & state to Firestore first, and DO NOT stop server AI on logout!
@@ -608,23 +691,29 @@ function BaltTradingApp() {
 
   const persistAiStateIfNeeded = useCallback(
     (uid: string, data: ServerAiState, force = false) => {
-      if (!emailVerifiedState) return;
+      const verified = Boolean(auth.currentUser?.emailVerified) || emailVerifiedState;
+      if (!verified) return;
       if (activeUserUidRef.current !== uid) return;
+      // Never wipe a user's saved cloud document with an unverified or brand-new blank serverless state
+      if (!force && !cloudLoadConfirmedRef.current) return;
+      if (!force && data.isFreshAccount && !hasAiAccountHistory(data)) return;
       const sig = JSON.stringify([
         data.enabled,
         data.strategy,
+        data.maxOpenPositions ?? 10,
         data.startingBalanceEur,
         data.cashBalanceEur,
         data.tradesCount,
         data.winsCount,
         data.lossesCount,
+        data.stoppedAtMs ?? 0,
         data.openPositions.map((p) => `${p.id}:${p.shares}:${p.stopLossEur}`).join(','),
         data.closedPositions.length,
         data.logs[0]?.id ?? '',
       ]);
       const now = Date.now();
       const changed = sig !== lastAiSaveSigRef.current;
-      const heartbeatDue = now - lastAiSaveAtRef.current >= 15_000 && data.totalTicks > 0;
+      const heartbeatDue = now - lastAiSaveAtRef.current >= 10_000 && data.totalTicks > 0;
       if (!force && !changed && !heartbeatDue) return;
       if (aiSaveInFlightRef.current && !force) return;
       aiSaveInFlightRef.current = true;
@@ -639,11 +728,52 @@ function BaltTradingApp() {
           aiSaveInFlightRef.current = false;
         });
     },
-    [emailVerifiedState]
+    [emailVerifiedState, hasAiAccountHistory]
   );
 
   const applyServerAiState = useCallback(
     (data: ServerAiState, saveImmediately = false) => {
+      // Detect newly opened AI buy positions (skip initial hydration so old trades never spam popups)
+      const openList = data.openPositions ?? [];
+      if (seenAiBuyIdsRef.current === null) {
+        const initial = new Set<string>();
+        for (const p of openList) initial.add(p.id);
+        for (const p of data.closedPositions ?? []) initial.add(p.id);
+        seenAiBuyIdsRef.current = initial;
+      } else {
+        const seen = seenAiBuyIdsRef.current;
+        const freshAiBuys = openList.filter(
+          (p) => !seen.has(p.id) && !p.notes?.startsWith('MANUAL:')
+        );
+        for (const p of openList) seen.add(p.id);
+        for (const p of data.closedPositions ?? []) seen.add(p.id);
+        if (freshAiBuys.length > 0) {
+          const newest = freshAiBuys[0];
+          const targetPct =
+            newest.entryPriceEur > 0
+              ? ((newest.target1Eur - newest.entryPriceEur) / newest.entryPriceEur) * 100
+              : 0;
+          setAiBuyPopup(newest);
+          setAiBuyPopupCopied(false);
+          if (soundEnabled) playSoftChime();
+          if (
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            Notification.permission === 'granted'
+          ) {
+            try {
+              new Notification(`Balt Trading · AI Bought ${newest.symbol}`, {
+                body: `Entry ${formatEur(newest.entryPriceEur)} · Target ${formatEur(
+                  newest.target1Eur
+                )} (+${targetPct.toFixed(1)}%) · Stop ${formatEur(newest.stopLossEur)}`,
+              });
+            } catch {
+              // popup toast already visible
+            }
+          }
+        }
+      }
+
       serverAiStateRef.current = data;
       setServerAiState(data);
       setAiStrategy(data.strategy);
@@ -652,49 +782,90 @@ function BaltTradingApp() {
         persistAiStateIfNeeded(uid, data, saveImmediately);
       }
     },
-    [persistAiStateIfNeeded]
+    [persistAiStateIfNeeded, soundEnabled]
   );
 
   const syncServerAiState = useCallback(async () => {
     if (!pinUnlocked || !authReady || !user) return;
+    if (aiPollInFlightRef.current) return;
     const expectedUid = user.uid;
+    const startEpoch = aiActionEpochRef.current;
+    aiPollInFlightRef.current = true;
     try {
-      // First load after login: pull saved AI trades & state from Firestore and hydrate server if needed
+      // First load after login: confirm Firestore read succeeded before allowing any cloud writes
       if (hydratedUidRef.current !== expectedUid) {
-        hydratedUidRef.current = expectedUid;
-        const cloudSnap = await loadAiStateFromFirestore(expectedUid);
-        if (activeUserUidRef.current !== expectedUid) return;
-        if (cloudSnap) {
+        const cloudResult = await loadAiStateFromFirestore(expectedUid);
+        if (activeUserUidRef.current !== expectedUid || aiActionEpochRef.current !== startEpoch) return;
+        if (!cloudResult.ok) {
+          // Transient Firestore read error — retry next second without overwriting saved state
+          return;
+        }
+        cloudLoadConfirmedRef.current = true;
+        if (cloudResult.state && hasAiAccountHistory(cloudResult.state)) {
           const hydrateResp = await apiFetch('/api/ai/hydrate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ snapshot: cloudSnap }),
+            body: JSON.stringify({ snapshot: cloudResult.state }),
           });
-          if (activeUserUidRef.current !== expectedUid) return;
-          if (hydrateResp.ok) {
-            const hydrated = (await hydrateResp.json()) as ServerAiState;
-            setAiError(null);
-            applyServerAiState(hydrated);
+          if (activeUserUidRef.current !== expectedUid || aiActionEpochRef.current !== startEpoch) return;
+          if (!hydrateResp.ok) {
             return;
           }
+          const hydrated = (await hydrateResp.json()) as ServerAiState;
+          hydratedUidRef.current = expectedUid;
+          setAiError(null);
+          applyServerAiState(hydrated);
+          return;
         }
+        hydratedUidRef.current = expectedUid;
       }
 
       const resp = await apiFetch('/api/ai/state');
-      if (activeUserUidRef.current !== expectedUid) return;
+      if (activeUserUidRef.current !== expectedUid || aiActionEpochRef.current !== startEpoch) return;
       if (!resp.ok) {
         const errData = (await resp.json().catch(() => ({}))) as { error?: string };
         setAiError(errData.error || `Unable to load your demo account (HTTP ${resp.status}).`);
         return;
       }
       const next = (await resp.json()) as ServerAiState;
-      if (activeUserUidRef.current !== expectedUid) return;
+      if (activeUserUidRef.current !== expectedUid || aiActionEpochRef.current !== startEpoch) return;
+
+      // Guard against cold-started serverless containers (e.g. Vercel) returning a blank account:
+      // never flip UI to OFF or overwrite Firestore — re-hydrate the fresh container immediately.
+      const current = serverAiStateRef.current;
+      if (next.isFreshAccount && current && hasAiAccountHistory(current)) {
+        const rehydrateResp = await apiFetch('/api/ai/hydrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ snapshot: current }),
+        });
+        if (activeUserUidRef.current !== expectedUid || aiActionEpochRef.current !== startEpoch) return;
+        if (rehydrateResp.ok) {
+          const rehydrated = (await rehydrateResp.json()) as ServerAiState;
+          setAiError(null);
+          applyServerAiState(rehydrated);
+        }
+        return;
+      }
+
+      // Guard against stale response from another container rolling back an explicit Start/Stop/Trade
+      if (
+        current &&
+        typeof current.stateUpdatedAtMs === 'number' &&
+        typeof next.stateUpdatedAtMs === 'number' &&
+        next.stateUpdatedAtMs < current.stateUpdatedAtMs
+      ) {
+        return;
+      }
+
       setAiError(null);
       applyServerAiState(next);
     } catch {
       // silent retry on next poll
+    } finally {
+      aiPollInFlightRef.current = false;
     }
-  }, [pinUnlocked, authReady, user, applyServerAiState]);
+  }, [pinUnlocked, authReady, user, applyServerAiState, hasAiAccountHistory]);
 
   // Keep UI synced with the signed-in user's personal Demo Account every 1s (closing tab/logout NEVER stops AI Mode!)
   useEffect(() => {
@@ -713,19 +884,40 @@ function BaltTradingApp() {
         throw new Error('Please sign in to use your personal demo account.');
       }
       const expectedUid = u.uid;
+      aiActionEpochRef.current += 1;
       setAiError(null);
       setAiBusy(true);
       try {
+        let currentSnap = serverAiStateRef.current;
+        if (!cloudLoadConfirmedRef.current && endpoint !== '/api/ai/hydrate') {
+          const cloudResult = await loadAiStateFromFirestore(expectedUid);
+          if (activeUserUidRef.current !== expectedUid) return;
+          if (cloudResult.ok) {
+            cloudLoadConfirmedRef.current = true;
+            hydratedUidRef.current = expectedUid;
+            if (cloudResult.state && hasAiAccountHistory(cloudResult.state)) {
+              currentSnap = {
+                ...(currentSnap ?? ({} as ServerAiState)),
+                ...(cloudResult.state as ServerAiState),
+              };
+            }
+          }
+        }
+        const bodyPayload: Record<string, unknown> = { ...(payload ?? {}) };
+        if (currentSnap && hasAiAccountHistory(currentSnap) && endpoint !== '/api/ai/hydrate') {
+          bodyPayload.snapshot = currentSnap;
+        }
         const resp = await apiFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload ?? {}),
+          body: JSON.stringify(bodyPayload),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           throw new Error(data.error || `Request failed (HTTP ${resp.status}).`);
         }
         if (activeUserUidRef.current === expectedUid) {
+          aiActionEpochRef.current += 1;
           applyServerAiState(data as ServerAiState, true);
         }
       } catch (err) {
@@ -735,21 +927,36 @@ function BaltTradingApp() {
         setAiBusy(false);
       }
     },
-    [requireSignedIn, applyServerAiState]
+    [requireSignedIn, applyServerAiState, hasAiAccountHistory]
   );
 
   const handleStartServerAi = useCallback(() => {
-    void postServerAiAction('/api/ai/start', { strategy: aiStrategy }).catch(() => {});
+    void postServerAiAction('/api/ai/start', {
+      strategy: aiStrategy,
+      maxOpenPositions: serverAiStateRef.current?.maxOpenPositions ?? 10,
+    }).catch(() => {});
   }, [postServerAiAction, aiStrategy]);
 
   const handleStopServerAi = useCallback(() => {
     void postServerAiAction('/api/ai/stop').catch(() => {});
   }, [postServerAiAction]);
 
+  const handleRefreshAi = useCallback(() => {
+    void fetchQuotes(true);
+    void postServerAiAction('/api/ai/refresh').catch(() => {});
+  }, [fetchQuotes, postServerAiAction]);
+
   const handleChangeServerAiStrategy = useCallback(
     (next: AiStrategy) => {
       setAiStrategy(next);
       void postServerAiAction('/api/ai/strategy', { strategy: next }).catch(() => {});
+    },
+    [postServerAiAction]
+  );
+
+  const handleChangeMaxPositions = useCallback(
+    (count: number) => {
+      void postServerAiAction('/api/ai/strategy', { maxOpenPositions: count }).catch(() => {});
     },
     [postServerAiAction]
   );
@@ -816,6 +1023,7 @@ function BaltTradingApp() {
         openPositionsCount={serverAiState?.openPositions.length ?? 0}
         unreadAlertsCount={unreadAlertsCount}
         aiActive={aiEnabled}
+        marketStatus={marketStatus ?? serverAiState?.marketStatus ?? null}
       />
 
       {syncError && (
@@ -836,6 +1044,7 @@ function BaltTradingApp() {
             quotesLoading={quotesLoading}
             lastUpdatedAt={lastUpdatedAt}
             maxPriceEur={maxPriceEur}
+            marketStatus={marketStatus ?? serverAiState?.marketStatus ?? null}
             onMaxPriceEurChange={setMaxPriceEur}
             onRefreshQuotes={() => void fetchQuotes(false)}
             onSelectSymbol={handleSelectSymbol}
@@ -877,9 +1086,12 @@ function BaltTradingApp() {
                 quotesCount={quotes.length}
                 isSignedIn={Boolean(user)}
                 userEmail={user?.email ?? null}
+                marketStatus={marketStatus ?? serverAiState?.marketStatus ?? null}
                 onStartAi={handleStartServerAi}
                 onStopAi={handleStopServerAi}
+                onRefreshAi={handleRefreshAi}
                 onChangeStrategy={handleChangeServerAiStrategy}
+                onChangeMaxPositions={handleChangeMaxPositions}
                 onBuyTopPick={handleServerAiBuyNow}
                 onManualBuy={handleServerManualBuy}
                 onClosePosition={handleServerAiClose}
@@ -959,6 +1171,107 @@ function BaltTradingApp() {
         initialMode={authModalMode}
         onClose={() => setAuthModalOpen(false)}
       />
+
+      {aiBuyPopup && (() => {
+        const targetPct =
+          aiBuyPopup.entryPriceEur > 0
+            ? ((aiBuyPopup.target1Eur - aiBuyPopup.entryPriceEur) / aiBuyPopup.entryPriceEur) * 100
+            : 0;
+        const stopPct =
+          aiBuyPopup.entryPriceEur > 0
+            ? ((aiBuyPopup.stopLossEur - aiBuyPopup.entryPriceEur) / aiBuyPopup.entryPriceEur) * 100
+            : 0;
+        const sizeEur = aiBuyPopup.shares * aiBuyPopup.entryPriceEur;
+        return (
+          <div
+            role="status"
+            aria-live="assertive"
+            className={`fixed right-4 z-50 w-[calc(100%-2rem)] max-w-sm rounded-lg border border-emerald-500/60 bg-[#111113] p-4 shadow-2xl ${
+              activeToast ? 'bottom-32' : 'bottom-4'
+            }`}
+          >
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
+                <Bot className="h-4 w-4" />
+              </div>
+              <div className="flex-1 min-w-0 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-emerald-400">
+                      AI BUY
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelectSymbol(aiBuyPopup.symbol);
+                        setAiBuyPopup(null);
+                      }}
+                      className="font-mono text-sm font-bold text-white hover:underline truncate"
+                    >
+                      {aiBuyPopup.symbol}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAiBuyPopup(null)}
+                    aria-label="Dismiss AI buy popup"
+                    className="text-zinc-500 hover:text-white shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded border border-zinc-800 bg-[#09090B] px-2.5 py-2 font-mono text-[11px]">
+                  <div>
+                    <span className="text-zinc-500 font-sans text-[10px] block">Entry</span>
+                    <span className="text-white font-semibold">{formatEur(aiBuyPopup.entryPriceEur)}</span>
+                  </div>
+                  <div>
+                    <span className="text-zinc-500 font-sans text-[10px] block">Size</span>
+                    <span className="text-zinc-200">{formatEur(sizeEur)} ({aiBuyPopup.shares} sh)</span>
+                  </div>
+                  <div>
+                    <span className="text-zinc-500 font-sans text-[10px] block">Target</span>
+                    <span className="text-emerald-400 font-semibold">
+                      {formatEur(aiBuyPopup.target1Eur)} (+{targetPct.toFixed(1)}%)
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-zinc-500 font-sans text-[10px] block">Stop</span>
+                    <span className="text-red-400">
+                      {formatEur(aiBuyPopup.stopLossEur)} ({stopPct.toFixed(1)}%)
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+                  <span>{aiBuyPopup.holdLabel || '5%+ · up to 2h'}</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPopupTrade(aiBuyPopup)}
+                      className="inline-flex items-center gap-1 rounded bg-white px-2.5 py-1 text-[10px] font-semibold text-black hover:bg-zinc-200"
+                    >
+                      {aiBuyPopupCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                      <span>{aiBuyPopupCopied ? 'Copied' : 'Copy Trade'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelectSymbol(aiBuyPopup.symbol);
+                        setAiBuyPopup(null);
+                      }}
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:border-zinc-500"
+                    >
+                      Chart
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {activeToast && (
         <div

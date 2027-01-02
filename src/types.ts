@@ -2,6 +2,18 @@ export type AppTab = 'scanner' | 'chart' | 'portfolio' | 'alerts';
 
 export type MarketState = 'PRE' | 'REGULAR' | 'POST' | 'CLOSED' | 'UNKNOWN';
 
+export interface MarketSessionSummary {
+  anyOpen: boolean;
+  anyRegularOpen: boolean;
+  usState: MarketState;
+  euState: MarketState;
+  ukState: MarketState;
+  label: string;
+  detail: string;
+  nextOpenText: string;
+  checkedAtMs: number;
+}
+
 export type ChartInterval = '1m' | '5m' | '15m' | '1h' | '1d';
 
 export interface CandlePoint {
@@ -98,7 +110,7 @@ export interface StockQuote {
   timeframeStats: Partial<Record<TimeframeKey, TimeframeMoveStat>> | null;
   plan: ExitLevelPlan;
   updatedAt: number;
-  dataSource: 'live_yahoo' | 'simulated_preview';
+  dataSource: 'live_yahoo';
 }
 
 export type TimeframeKey = '15m' | '30m' | '1h' | '2h' | '4h' | '1d' | '2d';
@@ -238,10 +250,24 @@ export interface ServerAiLogEntry {
   reason: string;
 }
 
+export interface NewsFeedStatus {
+  totalScans: number;
+  lastScanAtMs: number;
+  lastSource: string;
+  lastCategory?: string;
+  lastHeadline: string | null;
+  headlinesIndexed: number;
+  tickersWithNews: number;
+  sourcesActive: string[];
+  macroMood?: 'Risk-On' | 'Neutral' | 'Risk-Off';
+  macroScore?: number;
+}
+
 export interface ServerAiState {
   scope: 'user';
   enabled: boolean;
   strategy: 'scalp5' | 'conservative' | 'balanced' | 'aggressive';
+  maxOpenPositions?: number;
   startingBalanceEur: number;
   cashBalanceEur: number;
   realizedPnlEur: number;
@@ -259,4 +285,7 @@ export interface ServerAiState {
   logs: ServerAiLogEntry[];
   serverContinuousLoop: boolean;
   activeBackgroundCount: number;
+  isFreshAccount?: boolean;
+  marketStatus?: MarketSessionSummary;
+  intelStatus?: NewsFeedStatus;
 }
