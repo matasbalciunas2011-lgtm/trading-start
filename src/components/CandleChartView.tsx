@@ -709,11 +709,15 @@ export function CandleChartView({
               ) : (
                 <div className="font-mono text-base font-semibold text-zinc-400">—</div>
               )}
-              <div className="text-[10px] text-zinc-400">From price now</div>
+              <div className="text-[10px] text-zinc-400">
+                {quote?.marketState === 'CLOSED' || quote?.marketState === 'PRE' || quote?.marketState === 'POST'
+                  ? 'From last close'
+                  : 'From price now'}
+              </div>
             </div>
 
             <div>
-              <div className="text-[11px] text-zinc-400">1–2 Hr Move</div>
+              <div className="text-[11px] text-zinc-400">Past 2h Swing</div>
               <div className="font-mono text-base font-semibold tabular-nums text-white">
                 {quote?.avg2hMovePct !== null && quote?.avg2hMovePct !== undefined
                   ? `±${quote.avg2hMovePct.toFixed(1)}%`
@@ -722,7 +726,7 @@ export function CandleChartView({
               <div className="text-[10px] text-zinc-400">
                 {quote?.max2hMovePct
                   ? `Max ${quote.max2hMovePct.toFixed(1)}% · 2D ±${(quote.avg2dMovePct ?? 0).toFixed(1)}%`
-                  : 'Avg 2-hour swing'}
+                  : 'Historical 2-hour swing'}
               </div>
             </div>
 
