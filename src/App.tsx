@@ -27,6 +27,7 @@ import {
   updatePositionLevels,
 } from './lib/firestoreStore';
 import { formatEur, formatSignedEur } from './lib/indicators';
+import { getT212SellPriceEur } from './lib/t212Pricing';
 import {
   AI_STRATEGY_CONFIG,
   evaluateAiExit,
@@ -679,7 +680,8 @@ function BaltTradingApp() {
     const cash = serverAiState?.cashBalanceEur ?? start;
     let openVal = 0;
     for (const p of serverAiState?.openPositions ?? []) {
-      const live = quotesMap.get(p.symbol)?.priceEur ?? p.entryPriceEur;
+      const q = quotesMap.get(p.symbol);
+      const live = q && q.priceEur > 0 ? getT212SellPriceEur(q) : p.entryPriceEur;
       openVal += p.shares * live;
     }
     return start > 0 ? ((cash + openVal - start) / start) * 100 : 0;

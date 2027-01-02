@@ -1,4 +1,5 @@
 import { roundPrice } from './indicators';
+import { getT212SellPriceEur } from './t212Pricing';
 import type { PositionRecord, StockQuote } from '../types';
 
 export type AiStrategy = 'scalp5' | 'conservative' | 'balanced' | 'aggressive';
@@ -345,7 +346,7 @@ export function evaluateAiExit(
     // AI cannot sell while market is closed or in extended/pre-market hours
     if (q.marketState === 'CLOSED' || q.marketState === 'PRE' || q.marketState === 'POST') continue;
 
-    const live = q.priceEur;
+    const live = getT212SellPriceEur(q);
     const prevPeak = peakPrices.get(pos.id) ?? pos.entryPriceEur;
     const peak = Math.max(prevPeak, live, pos.entryPriceEur);
     peakPrices.set(pos.id, peak);

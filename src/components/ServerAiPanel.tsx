@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Bot, Check, Clock, Copy, Play, Plus, RefreshCw, RotateCcw, Server, Square, X } from 'lucide-react';
 import { formatEur, formatSignedEur, roundPrice } from '../lib/indicators';
 import { type AiStrategy } from '../lib/autoTrader';
+import { estimateT212Execution, getT212SellPriceEur } from '../lib/t212Pricing';
 import type { MarketSessionSummary, ServerAiPosition, ServerAiState, StockQuote } from '../types';
 
 interface ServerAiPanelProps {
@@ -108,7 +109,8 @@ export function ServerAiPanel({
     let openPnl = 0;
     let invested = 0;
     for (const p of openPositions) {
-      const live = quotesMap.get(p.symbol)?.priceEur ?? p.entryPriceEur;
+      const q = quotesMap.get(p.symbol);
+      const live = q && q.priceEur > 0 ? getT212SellPriceEur(q) : p.entryPriceEur;
       invested += p.shares * p.entryPriceEur;
       openVal += p.shares * live;
       openPnl += p.shares * (live - p.entryPriceEur);
@@ -518,9 +520,10 @@ export function ServerAiPanel({
                   setNewSymbol(v);
                   const found = quotesMap.get(v.trim());
                   if (found) {
-                    setNewStop(String(roundPrice(found.priceEur * 0.94)));
-                    setNewT1(String(roundPrice(found.priceEur * 1.08)));
-                    setNewT2(String(roundPrice(found.priceEur * 1.16)));
+                    const estBuy = estimateT212Execution(found).buyPriceEur;
+                    setNewStop(String(roundPrice(estBuy * 0.94)));
+                    setNewT1(String(roundPrice(estBuy * 1.08)));
+                    setNewT2(String(roundPrice(estBuy * 1.16)));
                   }
                 }}
                 placeholder="SOUN"
@@ -583,6 +586,20 @@ export function ServerAiPanel({
               </button>
             </div>
           </div>
+          {(() => {
+            const q = quotesMap.get(newSymbol.trim());
+            if (!q || q.priceEur <= 0) return null;
+            const ex = estimateT212Execution(q);
+            return (
+              <p className="text-[11px] font-mono text-zinc-400">
+                Est. T212 buy: <span className="text-zinc-200">{formatEur(ex.buyPriceEur)}</span>{' '}
+                (+{ex.buyMarkupPct.toFixed(2)}% spread{ex.fxFeePct > 0 ? ' + 0.15% FX' : ''}
+                {ex.stampDutyPct > 0 ? ' + 0.50% UK tax' : ''}) · sell:{' '}
+                <span className="text-zinc-200">{formatEur(ex.sellPriceEur)}</span> (-
+                {ex.sellDiscountPct.toFixed(2)}%)
+              </p>
+            );
+          })()}
           {buyErr && <p className="text-red-300">{buyErr}</p>}
         </form>
       )}
@@ -725,7 +742,12 @@ export function ServerAiPanel({
                   <th className="py-2 px-2">Mode</th>
                   <th className="py-2 px-2">Stock</th>
                   <th className="py-2 px-2 text-right">Bought At</th>
-                  <th className="py-2 px-2 text-right">Now / Sold</th>
+                  <th
+                    className="py-2 px-2 text-right"
+                    title="Accounts for Trading 212 bid/ask spread, 0.15% non-EUR FX fee, and 0.50% UK stamp duty on .L buys"
+                  >
+                    Sell / Exit
+                  </th>
                   <th className="py-2 px-2 text-right">Size</th>
                   <th className="py-2 px-2 text-right">P&amp;L (€)</th>
                   <th className="py-2 px-2 text-right">Return %</th>
@@ -736,9 +758,12 @@ export function ServerAiPanel({
               <tbody className="divide-y divide-zinc-800/60">
                 {combinedRows.map((pos) => {
                   const isManual = pos.notes?.startsWith('MANUAL:');
+                  const openQuote = pos.status === 'open' ? quotesMap.get(pos.symbol) : undefined;
                   const livePrice =
                     pos.status === 'open'
-                      ? quotesMap.get(pos.symbol)?.priceEur ?? pos.entryPriceEur
+                      ? openQuote && openQuote.priceEur > 0
+                        ? getT212SellPriceEur(openQuote)
+                        : pos.entryPriceEur
                       : pos.exitPriceEur ?? pos.entryPriceEur;
                   const cost = pos.shares * pos.entryPriceEur;
                   const pnl =

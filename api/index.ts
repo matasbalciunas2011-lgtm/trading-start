@@ -396,6 +396,47 @@ function roundPrice(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function roundT212ExecPrice(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value < 10) return Math.round(value * 10000) / 10000;
+  return Math.round(value * 1000) / 1000;
+}
+
+function estimateT212ServerExecution(
+  quote: Pick<StockQuoteServer, 'symbol' | 'priceEur' | 'currency' | 'region' | 'avgVolume'>
+): {
+  buyPriceEur: number;
+  sellPriceEur: number;
+  buyMarkupPct: number;
+  sellDiscountPct: number;
+} {
+  const mid = Math.max(0.0001, quote.priceEur);
+  const sym = (quote.symbol || '').toUpperCase();
+  const ccy = (quote.currency || '').toUpperCase();
+  const isUk = sym.endsWith('.L') || ccy === 'GBP' || ccy === 'GBX';
+  const isEur = ccy === 'EUR' || (!ccy && quote.region === 'EU' && !isUk);
+
+  const avgVol = Number(quote.avgVolume) || 0;
+  let halfSpreadPct = 0.22;
+  if (mid >= 5 && avgVol >= 10_000_000) halfSpreadPct = 0.06;
+  else if (mid >= 2 && avgVol >= 2_000_000) halfSpreadPct = 0.12;
+  else if (mid < 1 || (avgVol > 0 && avgVol < 500_000)) halfSpreadPct = 0.38;
+
+  // Trading 212 EUR account: 0.15% FX fee on non-EUR buys/sells + 0.50% UK stamp duty on .L buys
+  const fxFeePct = isEur ? 0 : 0.15;
+  const stampDutyPct = isUk ? 0.5 : 0;
+
+  const buyMarkupPct = Math.round((halfSpreadPct + fxFeePct + stampDutyPct) * 100) / 100;
+  const sellDiscountPct = Math.round((halfSpreadPct + fxFeePct) * 100) / 100;
+
+  return {
+    buyPriceEur: roundT212ExecPrice(mid * (1 + buyMarkupPct / 100)),
+    sellPriceEur: Math.max(0.0001, roundT212ExecPrice(mid * (1 - sellDiscountPct / 100))),
+    buyMarkupPct,
+    sellDiscountPct,
+  };
+}
+
 function sanitizeSymbol(raw: string): string {
   return raw.toUpperCase().replace(/[^A-Z0-9.\-]/g, '').slice(0, 16);
 }
@@ -2800,8 +2841,8 @@ app.post('/api/auth/pin-logout', (req, res) => {
 });
 
 // Protect all market & scanner endpoints behind the verified PIN token + rate limits
-app.use('/api/market', requirePinAuth, createRateLimiter('market', 180, 60_000));
-app.use('/api/scanner', requirePinAuth, createRateLimiter('scanner', 25, 60_000));
+app.use('/api/market', requirePinAuth, createRateLimiter('market', 600, 60_000));
+app.use('/api/scanner', requirePinAuth, createRateLimiter('scanner', 40, 60_000));
 
 app.get('/api/market/quotes', async (req, res) => {
   try {
@@ -2835,15 +2876,17 @@ app.get('/api/market/quotes', async (req, res) => {
       (sym) => prioritySet.has(sym) || !mergedMap.has(sym)
     );
 
-    // Return cached live quotes instantly, and refresh at most 18 stale symbols per request to keep latency low
+    // Return cached live quotes instantly; refresh every 1.5s when markets are open, 20s when closed
     const nowMs = Date.now();
+    const prelimStatus = computeMarketStatus(Array.from(mergedMap.values()));
+    const staleAfterMs = prelimStatus.anyRegularOpen ? 1_500 : 20_000;
     const toRefresh: string[] = [];
     for (const sym of allNeeded) {
       const cached = quoteCache.get(sym);
       if (cached && cached.quote.priceEur > 0 && cached.quote.priceEur <= maxPriceEur) {
         mergedMap.set(sym, cached.quote);
       }
-      const isStale = !cached || nowMs - cached.fetchedAt >= 1500;
+      const isStale = !cached || nowMs - cached.fetchedAt >= staleAfterMs;
       if (isStale && (prioritySet.has(sym) || toRefresh.length < 18)) {
         toRefresh.push(sym);
       }
@@ -2992,13 +3035,19 @@ app.get('/api/market/stream', async (req, res) => {
     if (timeoutId) clearTimeout(timeoutId);
   };
 
+  let lastPushAtMs = 0;
   const pushTick = async () => {
     if (closed || ticking || symbols.length === 0) return;
+    const now = Date.now();
+    const st = computeMarketStatus(Array.from(quoteCache.values()).map((c) => c.quote));
+    const minIntervalMs = st.anyRegularOpen ? 950 : 15_000;
+    if (lastPushAtMs > 0 && now - lastPushAtMs < minIntervalMs) return;
     ticking = true;
     try {
       const fx = await getFxRates();
       const quotes = await mapWithConcurrency(symbols, 6, (sym) => fetchYahooQuote(sym, fx));
       const valid = quotes.filter((q): q is StockQuoteServer => q !== null && q.priceEur > 0);
+      lastPushAtMs = Date.now();
       if (!closed && !res.writableEnded && !res.destroyed && valid.length > 0) {
         res.write(`data: ${JSON.stringify({ type: 'quotes', quotes: valid, ts: Date.now() })}\n\n`);
       }
@@ -3029,6 +3078,7 @@ app.get('/api/market/stream', async (req, res) => {
 
   req.on('close', cleanup);
   req.on('error', cleanup);
+  res.on('close', cleanup);
   await pushTick();
 });
 
@@ -3488,6 +3538,7 @@ function loadAiStateFromDisk() {
 }
 
 function persistAiStateToDisk() {
+  const tmpPath = `${AI_STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
   try {
     const dir = path.dirname(AI_STATE_FILE);
     if (!fs.existsSync(dir)) {
@@ -3497,13 +3548,17 @@ function persistAiStateToDisk() {
     for (const [k, v] of aiAccounts.entries()) {
       obj[k] = v;
     }
-    const tmpPath = `${AI_STATE_FILE}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify({ updatedAtMs: Date.now(), accounts: obj }), {
       encoding: 'utf8',
       mode: 0o600,
     });
     fs.renameSync(tmpPath, AI_STATE_FILE);
   } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
     console.error('Failed to persist AI state:', err);
   }
 }
@@ -3659,7 +3714,8 @@ function scoreQuoteForServerAi(
   const finalScore = Math.max(0, Math.min(100, Math.round(score)));
   const effectiveStopPct = Math.max(0.5, cfg.stopLossPct * risk.tightStopScale);
   const takeProfitPct = Math.max(5.0, cfg.takeProfitPct);
-  const entry = Math.max(0.0001, quote.priceEur);
+  const t212Exec = estimateT212ServerExecution(quote);
+  const entry = Math.max(0.0001, t212Exec.buyPriceEur);
   const stopLossEur = roundPrice(entry * (1 - effectiveStopPct / 100));
   const target1Eur = roundPrice(entry * (1 + takeProfitPct / 100));
   const target2Eur = roundPrice(entry * (1 + (takeProfitPct * 1.6) / 100));
@@ -3697,7 +3753,8 @@ function computeServerAiReturnPct(
 ): number {
   let openVal = 0;
   for (const pos of acct.openPositions) {
-    const live = quotesMap.get(pos.symbol)?.priceEur ?? pos.entryPriceEur;
+    const q = quotesMap.get(pos.symbol);
+    const live = q && q.priceEur > 0 ? estimateT212ServerExecution(q).sellPriceEur : pos.entryPriceEur;
     openVal += pos.shares * live;
   }
   return acct.startingBalanceEur > 0
@@ -3765,21 +3822,32 @@ function executeServerAiBuy(
   // Size each trade off TOTAL account equity divided by chosen max stocks (1 stock = 100%, 2 = 50%, 10 = 10%)
   let openValueEur = 0;
   for (const p of acct.openPositions) {
-    const liveP = quoteCache.get(p.symbol)?.quote.priceEur ?? p.entryPriceEur;
+    const heldQ = quoteCache.get(p.symbol)?.quote;
+    const liveP = heldQ && heldQ.priceEur > 0 ? estimateT212ServerExecution(heldQ).sellPriceEur : p.entryPriceEur;
     openValueEur += p.shares * liveP;
   }
   const equityEur = Math.max(acct.startingBalanceEur, acct.cashBalanceEur + openValueEur);
+  const currentReturnPct =
+    acct.startingBalanceEur > 0
+      ? ((acct.cashBalanceEur + openValueEur - acct.startingBalanceEur) / acct.startingBalanceEur) * 100
+      : 0;
   const allocPct = isManual ? pick.allocationPct : getEffectiveAllocationPct(acct);
   const desiredEur = roundMoney2(equityEur * allocPct);
   const minTradeEur = acct.cashBalanceEur >= 5 ? 5 : acct.cashBalanceEur;
   const targetEur = Math.min(acct.cashBalanceEur, Math.max(minTradeEur, desiredEur));
-  const entryPriceEur = pick.quote.priceEur;
+  const t212Exec = estimateT212ServerExecution(pick.quote);
+  const entryPriceEur = t212Exec.buyPriceEur;
   const shares = Math.round((targetEur / entryPriceEur) * 10000) / 10000;
   const costEur = roundMoney2(shares * entryPriceEur);
   if (shares <= 0 || costEur > acct.cashBalanceEur + 0.01) return false;
 
   const now = Date.now();
   const reasonSummary = pick.reasons.join(' · ');
+  const stopPct = Math.max(0.5, cfg.stopLossPct * getServerAiRiskState(acct.strategy, currentReturnPct).tightStopScale);
+  const targetPct = Math.max(5.0, cfg.takeProfitPct);
+  const buyStopLossEur = roundPrice(entryPriceEur * (1 - stopPct / 100));
+  const buyTarget1Eur = roundPrice(entryPriceEur * (1 + targetPct / 100));
+  const buyTarget2Eur = roundPrice(entryPriceEur * (1 + (targetPct * 1.6) / 100));
   const pos: ServerAiPosition = {
     id: `ai_${now}_${crypto.randomBytes(4).toString('hex')}`,
     symbol: pick.quote.symbol,
@@ -3787,9 +3855,9 @@ function executeServerAiBuy(
     status: 'open',
     shares,
     entryPriceEur,
-    stopLossEur: pick.stopLossEur,
-    target1Eur: pick.target1Eur,
-    target2Eur: pick.target2Eur,
+    stopLossEur: Math.min(pick.stopLossEur, buyStopLossEur) > 0 ? buyStopLossEur : pick.stopLossEur,
+    target1Eur: Math.max(pick.target1Eur, buyTarget1Eur),
+    target2Eur: Math.max(pick.target2Eur, buyTarget2Eur),
     peakPriceEur: entryPriceEur,
     holdHorizon: pick.holdHorizon,
     holdLabel: pick.holdLabel,
@@ -3801,13 +3869,13 @@ function executeServerAiBuy(
   acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
   acct.lastBuyAtMs = now;
   acct.stateUpdatedAtMs = now;
-  acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${pick.quote.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
+  acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${pick.quote.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 3)} (incl. T212 +${t212Exec.buyMarkupPct.toFixed(2)}%)`;
   pushServerAiLog(acct, {
     action: 'BUY',
     symbol: pick.quote.symbol,
     priceEur: entryPriceEur,
     amountEur: costEur,
-    reason: `${pick.score}/100 · ${reasonSummary}`,
+    reason: `${pick.score}/100 · ${reasonSummary} · T212 +${t212Exec.buyMarkupPct.toFixed(2)}%`,
   });
   return true;
 }
@@ -3857,7 +3925,7 @@ function tickSingleAiAccount(
     if (!q || q.priceEur <= 0) continue;
     if (!isQuoteRegularMarketOpen(q, marketStatus)) continue;
 
-    const live = q.priceEur;
+    const live = estimateT212ServerExecution(q).sellPriceEur;
     const isManual = pos.notes?.startsWith('MANUAL:');
     const peak = Math.max(pos.peakPriceEur || pos.entryPriceEur, live, pos.entryPriceEur);
     if (peak !== pos.peakPriceEur) {
@@ -4144,7 +4212,7 @@ app.all('/api/ai/cron', async (req, res) => {
 
 app.use('/api/ai', requirePinAuth);
 
-app.get('/api/ai/state', createRateLimiter('ai-read', 180, 60_000), async (req, res) => {
+app.get('/api/ai/state', createRateLimiter('ai-state', 300, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4339,7 +4407,7 @@ function tryHydrateAccountFromSnapshot(
   return false;
 }
 
-app.post('/api/ai/hydrate', createRateLimiter('ai-write', 60, 60_000), async (req, res) => {
+app.post('/api/ai/hydrate', createRateLimiter('ai-hydrate', 120, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4353,7 +4421,7 @@ app.post('/api/ai/hydrate', createRateLimiter('ai-write', 60, 60_000), async (re
   }
 });
 
-app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+app.post('/api/ai/start', createRateLimiter('ai-start', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4393,7 +4461,7 @@ app.post('/api/ai/start', createRateLimiter('ai-write', 30, 60_000), async (req,
   }
 });
 
-app.post('/api/ai/refresh', createRateLimiter('ai-write', 60, 60_000), async (req, res) => {
+app.post('/api/ai/refresh', createRateLimiter('ai-refresh', 90, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4402,19 +4470,26 @@ app.post('/api/ai/refresh', createRateLimiter('ai-write', 60, 60_000), async (re
     if (body.snapshot) {
       tryHydrateAccountFromSnapshot(acct, body.snapshot, true);
     }
+    const refreshStatus = computeMarketStatus(Array.from(quoteCache.values()).map((c) => c.quote));
     await Promise.allSettled([
       runOneSecondIntelScan(),
       acct.enabled
         ? runAllActiveServerAiTicks(acct.accountKey)
-        : acct.openPositions.length > 0
+        : acct.openPositions.length > 0 && refreshStatus.anyRegularOpen
         ? (async () => {
             const fx = await getFxRates();
             await mapWithConcurrency(acct.openPositions.slice(0, 12), 6, (p) => fetchYahooQuote(p.symbol, fx));
           })()
         : Promise.resolve(),
     ]);
-    acct.stateUpdatedAtMs = Math.max(acct.stateUpdatedAtMs ?? 0, Date.now());
-    persistAiStateToDisk();
+    if (acct.enabled && !refreshStatus.anyRegularOpen) {
+      const closedMsg = `${refreshStatus.label} — AI waiting for market open.`;
+      if (acct.lastStatusMsg !== closedMsg) {
+        acct.lastStatusMsg = closedMsg;
+        acct.stateUpdatedAtMs = Date.now();
+        persistAiStateToDisk();
+      }
+    }
     res.json(serializeAiState(acct));
   } catch (err) {
     console.error('AI refresh error:', err);
@@ -4422,7 +4497,7 @@ app.post('/api/ai/refresh', createRateLimiter('ai-write', 60, 60_000), async (re
   }
 });
 
-app.post('/api/ai/stop', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+app.post('/api/ai/stop', createRateLimiter('ai-stop', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4449,7 +4524,7 @@ app.post('/api/ai/stop', createRateLimiter('ai-write', 30, 60_000), async (req, 
   }
 });
 
-app.post('/api/ai/strategy', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+app.post('/api/ai/strategy', createRateLimiter('ai-strategy', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4486,7 +4561,7 @@ app.post('/api/ai/strategy', createRateLimiter('ai-write', 30, 60_000), async (r
   }
 });
 
-app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+app.post('/api/ai/buy', createRateLimiter('ai-buy', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4509,7 +4584,8 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
         res.status(404).json({ error: `Live quote for ${requestedSymbol} not found.` });
         return;
       }
-      const entryPriceEur = q.priceEur;
+      const t212Exec = estimateT212ServerExecution(q);
+      const entryPriceEur = t212Exec.buyPriceEur;
       let shares = 0;
       if (body.shares !== undefined && Number(body.shares) > 0) {
         shares = Math.round(Number(body.shares) * 10000) / 10000;
@@ -4555,13 +4631,13 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
       acct.openPositions = [pos, ...acct.openPositions];
       acct.cashBalanceEur = Math.max(0, roundMoney2(acct.cashBalanceEur - costEur));
       acct.stateUpdatedAtMs = now;
-      acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 2)}`;
+      acct.lastStatusMsg = `Bought €${costEur.toFixed(2)} of ${q.symbol} at €${entryPriceEur.toFixed(entryPriceEur < 1 ? 4 : 3)} (incl. T212 +${t212Exec.buyMarkupPct.toFixed(2)}%)`;
       pushServerAiLog(acct, {
         action: 'BUY',
         symbol: q.symbol,
         priceEur: entryPriceEur,
         amountEur: costEur,
-        reason: rawNote || 'Manual demo buy',
+        reason: `${rawNote || 'Manual demo buy'} · T212 +${t212Exec.buyMarkupPct.toFixed(2)}%`,
       });
       persistAiStateToDisk();
       res.json(serializeAiState(acct));
@@ -4624,7 +4700,7 @@ app.post('/api/ai/buy', createRateLimiter('ai-write', 30, 60_000), async (req, r
   }
 });
 
-app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req, res) => {
+app.post('/api/ai/close', createRateLimiter('ai-close', 60, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;
@@ -4659,8 +4735,12 @@ app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req,
         return;
       }
     }
-    const exitPriceEur = liveQuote?.priceEur ?? pos.entryPriceEur;
-    executeServerAiClose(acct, pos, exitPriceEur, 'Manual close by user');
+    const exitExec = liveQuote ? estimateT212ServerExecution(liveQuote) : null;
+    const exitPriceEur = exitExec ? exitExec.sellPriceEur : pos.entryPriceEur;
+    const closeReason = exitExec
+      ? `Manual close by user (T212 -${exitExec.sellDiscountPct.toFixed(2)}%)`
+      : 'Manual close by user';
+    executeServerAiClose(acct, pos, exitPriceEur, closeReason);
     persistAiStateToDisk();
     res.json(serializeAiState(acct));
   } catch (err) {
@@ -4669,7 +4749,7 @@ app.post('/api/ai/close', createRateLimiter('ai-write', 30, 60_000), async (req,
   }
 });
 
-app.post('/api/ai/reset', createRateLimiter('ai-write', 20, 60_000), async (req, res) => {
+app.post('/api/ai/reset', createRateLimiter('ai-reset', 30, 60_000), async (req, res) => {
   try {
     const ownerId = await resolveAiOwnerId(req, res);
     if (!ownerId) return;

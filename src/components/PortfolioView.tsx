@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Bot, Lock, Search } from 'lucide-react';
 import { formatEur, formatSignedEur } from '../lib/indicators';
 import { AI_STRATEGY_CONFIG, type AiPick, type AiStrategy } from '../lib/autoTrader';
+import { getT212SellPriceEur } from '../lib/t212Pricing';
 import { MiniLiveChart } from './MiniLiveChart';
 import type { PositionRecord, ServerAiState, StockQuote } from '../types';
 
@@ -57,7 +58,8 @@ export function PortfolioView({
     const cash = serverAiState?.cashBalanceEur ?? start;
     let openVal = 0;
     for (const p of openServerPositions) {
-      const live = quotesMap.get(p.symbol)?.priceEur ?? p.entryPriceEur;
+      const q = quotesMap.get(p.symbol);
+      const live = q && q.priceEur > 0 ? getT212SellPriceEur(q) : p.entryPriceEur;
       openVal += p.shares * live;
     }
     const equity = cash + openVal;
